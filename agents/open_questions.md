@@ -1,8 +1,8 @@
 # Open Questions
 
-- `Unknown`: `README.md` references `scripts/convert_athena_to_reference.py`, but that file is not present in the inspected repository tree. Where is the intended reference-regeneration path documented now?
-- `Unknown`: Should the README boundary-condition constant table be corrected to match `src/mhd_config.f90`?
-- `Unknown`: What is the supported local build recipe for machines that do not match the Linux-style HDF5 paths hard-coded in `Makefile`? The 2026-06-20 macOS/Homebrew audit found no `h5fc`, no discoverable `hdf5.mod`, and no `libhdf5_fortran` under `/opt/homebrew` or `/usr/local`.
-- `Unknown`: Is Homebrew GCC on current macOS expected to need additional sysroot or linker setup before CHIMERA can build? In the 2026-06-20 audit, even a hello-world `gfortran` link failed with `ld: library 'System' not found`.
-- `Unknown`: Is `pytest` expected to be provisioned externally for contributors, or should the repository document a bootstrap path for Python test dependencies? The audited `python3` also lacked `numpy`, `h5py`, and `matplotlib`.
-- `Unknown`: Are there accepted solver/limiter combinations beyond the defaults that should be documented as supported versus experimental?
+- `Unknown`: What should `parameters/M_s` and `parameters/beta` mean for problem types `1-4`? `src/main.f90::main` always writes them, but the inspected source only assigns `M_s_actual` and `beta_actual` inside `src/mhd_init.f90::setup_GRF_fields` for `problem_type=5`.
+- `Unknown`: Is `BC_FIXED` / `BC_INFLOW` intended to be real runtime functionality or only partial future plumbing? `src/mhd_bc.f90::fill_ghost_cells` supports those branches, but no built-in problem uses them and the main loop never passes an `f_ambient` field.
+- `Unknown`: Should `src/mhd_change_states.f90::apply_conserved_floors` implement the standalone magnetic-energy clamp described in its comments, or should the comments/docs be corrected to reflect the current behavior of mass flooring plus momentum capping only?
+- `Unknown`: Which compile-time alternatives are actually supported versus merely present in source? The current automated evidence covers only the default `Rusanov + MC + slope limiting + MOOD` build, not `HLLE`, `HLLD`, `Van Leer`, or the no-limiter / no-MOOD branches.
+- `Unknown`: Where is the intended regeneration workflow for `tests/validation/ot_reference.h5` documented now that `README.md` references `scripts/convert_athena_to_reference.py` but that script is not present in the inspected tree?
+- `Unknown`: Does the project want to preserve the current asymmetry of outflow handling at xlo/ylo versus xhi/yhi as the scientific contract, or should that behavior be revisited intentionally before future solver changes? The current source applies explicit xlo/ylo corrections in `src/main.f90::main` on top of `src/mhd_flux.f90::update_conserved`.

@@ -1,34 +1,57 @@
 # Scientific Contract
 
-This page records behaviors and artifacts that future work should preserve unless the user explicitly authorizes a scientific change.
+This page records solver behaviors, data semantics, and protected artifacts that future work should preserve unless the user explicitly authorizes a scientific change.
 
 ## Protected External Surface
-- `Verified`: The solver CLI is parsed in `src/mhd_init.f90` as `./chimera <problem_type> <N> <seed> [output_path] [h5_filename] [target_M_s] [target_beta]`.
-- `Verified`: `problem_type` values `1` through `5` select the built-in OT, KH, field-loop, rotor, and Monte Carlo / GRF setups.
-- `Verified`: The solver writes a single HDF5 file through `src/mhd_write_h5.f90`.
+- `Verified`: The solver CLI is `./chimera <problem_type> <N> <seed> [output_path] [h5_filename] [target_M_s] [target_beta]`, parsed by `src/mhd_init.f90::get_user_options`.
+- `Verified`: `problem_type` values `1..5` select Orszag-Tang, Kelvin-Helmholtz, field-loop advection, rotor, and Monte Carlo / GRF setups through `src/mhd_init.f90::initialize_problem`.
+- `Verified`: The solver writes one HDF5 file per run through `src/mhd_write_h5.f90::write_prims_to_hdf5`.
 
-## Output Semantics That Tests Rely On
-- `Verified`: `src/main.f90` stores `P_all = P - 0.5d0*(Bx*Bx + By*By)` before output, so the `/P` group contains thermal pressure, not total pressure.
-- `Verified`: `src/mhd_write_h5.f90` writes groups `rho`, `P`, `Bx`, `By`, `Vx`, `Vy`, `time/sim_time`, and `parameters/{gamma,M_s,beta}`.
-- `Verified`: `tests/structural/test_structural.py` treats that HDF5 structure as contractual behavior.
+## State Definitions Future Work Must Preserve
+- `Verified`: The evolved conserved state is cell-integrated `Mass`, `Momx`, `Momy`, and `Energy`, not per-volume densities. `src/mhd_change_states.f90::get_conserved` defines `Mass = rho*vol`, `Mom = rho*v*vol`, and `Energy = [p_th/(gamma-1) + 0.5*rho|v|^2 + 0.5|B|^2]*vol`.
+- `Verified`: The magnetic field is evolved in face-centered form (`b_x`, `b_y`) and only averaged back to cell-centered `Bx`, `By` for primitive recovery and flux evaluation through `src/mhd_field_ops.f90::average_face_to_cell_B`.
+- `Verified`: The in-memory variable `P` is total pressure `p_th + 0.5*(Bx^2+By^2)`, not thermal pressure. This is a core semantic distinction used by `src/mhd_change_states.f90::get_primitive`, `src/main.f90::compute_stage_fluxes`, and the HDF5 writer path.
+- `Verified`: HDF5 `/P` is thermal pressure, because `src/main.f90::main` stores `P_all = P - 0.5*(Bx*Bx + By*By)` before calling `write_prims_to_hdf5`. `tests/structural/test_structural.py` treats that as contractual.
+- `Verified`: The solver is 2D in x and y only. The runtime state and flux routines include `rho`, `vx`, `vy`, `Bx`, and `By`, but no `vz` or `Bz`.
+- `Verified`: The code uses normalized problem data with `boxsize = 1.0d0` from `src/mhd_config.f90`; no unit-conversion layer exists in the inspected source.
 
-## Numerical Expectations Already Encoded In Tests
-- `Verified`: Periodic OT, field-loop, and KH runs are expected to conserve mass to machine precision in the current test suite.
-- `Verified`: Density and thermal pressure are expected to remain positive across standard and stress-test runs.
-- `Verified`: The field-loop problem is expected to show improving error with resolution.
-- `Verified`: The RK3-specific tests treat SSP behavior, early-time non-increasing energy, and bounded OT energy loss as regressions worth catching.
-- `Verified`: Validation tests protect both qualitative published bounds and convergence behavior for the OT vortex.
+## Numerical Algorithm Future Work Must Preserve
+- `Verified`: Time integration is SSP-RK3 with the standard Shu-Osher stage blends implemented in `src/main.f90::main`.
+- `Verified`: `dt` is computed once per full step from `u^n` using `0.3 * min(dx / (c_f + |v|))`, then clipped to land on output times.
+- `Verified`: The spatial operator is the ordered sequence in `src/main.f90::compute_stage_fluxes`:
+  ghost-cell fill -> centered gradients -> optional slope limiting -> MUSCL face reconstruction -> MOOD-like face fallback -> thermal-pressure face check -> x/y Riemann solves.
+- `Verified`: Default compile-time choices are `RIEMANN_RUSANOV`, `LIMITER_MC`, `useSlopeLimiting=.true.`, and `fallback_2_MOOD=.true.` from `src/mhd_config.f90`. The test suite is primarily evidence for this default configuration.
+- `Verified`: `src/mhd_flux.f90::compute_fluxes` supports `Rusanov`, `HLLE`, and `HLLD`; `HLLD` includes several degeneracy guards and per-interface fallbacks to simpler fluxes.
+- `Verified`: Magnetic divergence control is constrained transport: `src/mhd_flux.f90::constrained_transport` assembles corner `Ez` from `flux_By_X` and `flux_Bx_Y`, then updates `b_x` and `b_y` through `src/mhd_field_ops.f90::compute_curl_2d(-Ez, ...)`.
+- `Verified`: `src/mhd_field_ops.f90::compute_divB` is diagnostic-only. It is printed in `src/main.f90::main` but does not feed back into the evolution.
 
-## Reference Data And Protected Artifacts
-- `Verified`: `tests/validation/ot_reference.h5` has an explicit SHA-256 checksum guard in `tests/validation/test_validation.py`.
-- `Verified`: During this workspace-bootstrap task, the user prohibited edits to tests, validation logic, and `tests/validation/ot_reference.h5`.
-- `Verified`: For future tasks, `tests/validation/ot_reference.h5` and validation-reference expectations should still be treated as protected unless a user explicitly authorizes regeneration or criteria changes.
-- `Verified`: `README.md` should not be treated as proof of scientific behavior when source and tests can verify the current implementation.
+## Positivity, Floors, And Guards
+- `Verified`: Active scalar floors/guards in source are `rho_floor = 1e-12`, `P_floor = 1e-12`, `e_floor_frac = 1e-10`, a reconstruction face floor of `1e-8` for density/pressure face states, a near-vacuum velocity cap `V_MAX = 50`, a timestep lower bound `1e-12`, and a CFL near-vacuum fast-speed cap of `50` when `rho < 1e-3`.
+- `Verified`: `src/mhd_change_states.f90::get_primitive` enforces an absolute pressure floor and a proportional thermal-pressure floor after conserved-to-primitive recovery.
+- `Verified`: `src/mhd_derivatives.f90::thermal_pressure_check` resets troubled face states back to cell-center values when implied thermal pressure would fall below `P_floor`.
+- `Verified`: `src/mhd_change_states.f90::apply_conserved_floors` floors mass, zeroes momentum in mass-floored cells, and caps momentum magnitude; it does not implement a general conservative energy clamp despite comments that suggest one.
+- `Inferred`: Because primitive recovery can floor thermal pressure after `Energy` is already stored, primitives can temporarily cease to be a strict algebraic inverse of the stored conserved energy.
+
+## Boundary And Output Semantics
+- `Verified`: Built-in problems only use periodic BCs (`problem_type` 1, 2, 3, 5) or outflow BCs (`problem_type` 4). `BC_FIXED` and `BC_INFLOW` exist in `src/mhd_bc.f90::fill_ghost_cells`, but no built-in setup uses them.
+- `Verified`: `fill_ghost_cells()` implements periodic wrap, outflow zero-gradient copy, and fixed/inflow ghost fill through an optional `f_ambient` argument.
+- `Verified`: Nonperiodic conserved updates are asymmetric by design: `src/mhd_flux.f90::update_conserved` handles xlo/ylo incoming-flux logic, while `src/main.f90::main` adds explicit xlo/ylo outflow boundary corrections after each RK stage.
+- `Verified`: `src/mhd_write_h5.f90::write_prims_to_hdf5` writes groups `rho`, `P`, `Bx`, `By`, `Vx`, `Vy`, `time`, and `parameters`, with `time/sim_time` and parameter datasets `gamma`, `M_s`, and `beta`.
+- `Verified`: The first written snapshot is not the initial condition. Output buffering begins only when `t >= outputCount*tOut`, so the earliest snapshot is near `tOut = 0.01`.
+
+## Test-Backed Regression Expectations
+- `Verified`: `tests/physics/test_physics.py` and `tests/physics/test_rk3.py` require periodic OT, field-loop, and KH runs to conserve mass to machine precision in the default build.
+- `Verified`: `tests/physics/test_physics.py`, `tests/physics/test_rk3.py`, and `tests/stress/test_stress.py` require density and thermal pressure to remain positive across standard and stress-test runs.
+- `Verified`: `tests/physics/test_physics.py` requires field-loop error to decrease with refinement and sets a minimum acceptable convergence ratio of `1.5`.
+- `Verified`: `tests/physics/test_rk3.py` treats SSP-like non-oscillatory behavior, early-time non-increasing OT energy, and OT energy loss below `3%` near `t=0.5` as regression checks.
+- `Verified`: `tests/validation/test_validation.py` protects OT published bounds, OT self-convergence, and the SHA-256 checksum of `tests/validation/ot_reference.h5`.
+- `Inferred`: Periodic constrained transport should preserve discrete divergence to machine precision because `tests/fortran/test_field_ops.f90` verifies the same discrete `div(curl)` identity used by `constrained_transport`, but the repo does not contain an end-to-end runtime assertion of that invariant.
 
 ## Areas Requiring Explicit Approval
-- `Verified`: The root agent policy for this repo requires approval before changing equations, numerical schemes, normalization, boundary-condition meaning, conserved-variable definitions, default solver choices, or output semantics.
-- `Inferred`: Changes in `src/mhd_change_states.f90`, `src/mhd_flux.f90`, `src/mhd_derivatives.f90`, `src/mhd_bc.f90`, `src/mhd_field_ops.f90`, and problem setup routines in `src/mhd_init.f90` are especially likely to cross that boundary.
+- `Verified`: Repository policy requires approval before changing equations, numerical schemes or stage formulas, normalization or unit meaning, boundary-condition meaning, conserved-variable definitions, default solver/limiter choices, output semantics, or reference-data expectations.
+- `Verified`: Changes in `src/mhd_change_states.f90`, `src/mhd_derivatives.f90`, `src/mhd_flux.f90`, `src/mhd_field_ops.f90`, `src/mhd_bc.f90`, and the problem-setup routines in `src/mhd_init.f90` are especially likely to cross that line.
 
 ## Unknowns To Avoid Guessing On
-- `Unknown`: The intended process for regenerating `ot_reference.h5` is not fully reproducible from the current repo because the README names a conversion script that is not present.
-- `Unknown`: The full set of scientifically accepted parameter regimes beyond the checked test ranges is not documented in the inspected files.
+- `Unknown`: `M_s_actual` and `beta_actual` are only explicitly assigned in `src/mhd_init.f90::setup_GRF_fields`, but are written for every run. Their intended semantics for problem types `1-4` are unresolved from source/tests alone.
+- `Unknown`: The intended runtime support level for `BC_FIXED` and `BC_INFLOW` is unresolved. Source contains plumbing, but no built-in problem or automated test exercises those paths.
+- `Unknown`: The intended regeneration path for `tests/validation/ot_reference.h5` is unresolved because `README.md` references a conversion script that is not present in the inspected tree.

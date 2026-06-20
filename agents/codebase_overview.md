@@ -1,39 +1,57 @@
 # Codebase Overview
 
-See [build_and_test.md](build_and_test.md) for execution entrypoints and [scientific_contract.md](scientific_contract.md) for protected behavior.
+See [build_and_test.md](build_and_test.md) for command surfaces and [scientific_contract.md](scientific_contract.md) for solver behaviors that future work must preserve.
 
 ## Repository Map
-- `Verified`: `src/` contains the Fortran solver and module decomposition:
-  `main.f90`, `mhd_config.f90`, `mhd_init.f90`, `mhd_bc.f90`, `mhd_change_states.f90`, `mhd_derivatives.f90`, `mhd_field_ops.f90`, `mhd_flux.f90`, and `mhd_write_h5.f90`.
-- `Verified`: `tests/` contains `fortran/`, `structural/`, `physics/`, `stress/`, and `validation/`, plus shared pytest fixtures in `tests/conftest.py`.
-- `Verified`: `scripts/` contains `run_mhd.py`, `run_mhd_MC.py`, and `run_tests.py`.
-- `Verified`: The repo root also contains `README.md`, `Makefile`, `LICENSE`, and the committed validation reference `tests/validation/ot_reference.h5`.
+- `Verified`: `src/` contains the runtime entrypoint and eight solver modules: `main.f90`, `mhd_config.f90`, `mhd_init.f90`, `mhd_bc.f90`, `mhd_change_states.f90`, `mhd_derivatives.f90`, `mhd_field_ops.f90`, `mhd_flux.f90`, and `mhd_write_h5.f90`.
+- `Verified`: `tests/` is split into `fortran/`, `structural/`, `physics/`, `stress/`, and `validation/`, with shared pytest fixtures in `tests/conftest.py`.
+- `Verified`: `scripts/` contains the user-facing helpers `run_tests.py`, `run_mhd.py`, and `run_mhd_MC.py`.
+- `Verified`: The root also contains `Makefile`, `README.md`, `LICENSE`, and the committed validation artifact `tests/validation/ot_reference.h5`.
 
-## Solver Flow
-- `Verified`: `src/main.f90` is the runtime entrypoint. It calls `get_user_options()`, `initialize_variables()`, `initialize_problem()`, converts the initial primitive state with `get_conserved()`, advances with SSP-RK3 stages, and writes HDF5 output through `write_prims_to_hdf5()`.
-- `Verified`: `src/mhd_init.f90` owns CLI parsing, array allocation, problem selection, and initial-condition setup.
-- `Verified`: `src/mhd_change_states.f90` owns primitive/conserved conversion and conserved-variable floors.
-- `Verified`: `src/mhd_bc.f90`, `src/mhd_derivatives.f90`, `src/mhd_flux.f90`, and `src/mhd_field_ops.f90` provide ghost-cell filling, gradients/reconstruction, Riemann fluxes plus constrained transport, and magnetic-field diagnostics/operators.
-- `Verified`: `src/mhd_write_h5.f90` owns file creation and the on-disk HDF5 group structure.
+## Runtime Entry Point
+- `Verified`: `src/main.f90::main` is the only runtime entrypoint. It imports `mhd_config`, `mhd_init`, `mhd_field_ops`, `mhd_change_states`, `mhd_derivatives`, `mhd_flux`, `mhd_write_h5`, and `mhd_bc`, then drives setup, SSP-RK3 stepping, diagnostics, and HDF5 output.
+- `Verified`: Startup flow is `mhd_init::get_user_options()` -> `mhd_init::initialize_variables()` -> grid construction in `main` (`dx`, `vol`, `xlin`, `X`, `Y`) -> `mhd_init::initialize_problem()` -> `mhd_change_states::get_conserved()`.
+- `Verified`: The timestep loop in `src/main.f90::main` is:
+  `average_face_to_cell_B()` -> `get_primitive()` -> CFL `dt` -> `compute_stage_fluxes()` -> `update_conserved()` for `Mass/Momx/Momy/Energy` -> `apply_conserved_floors()` -> `constrained_transport()` -> xlo/ylo outflow flux correction if needed -> SSP-RK3 blending -> diagnostics/output buffering -> `write_prims_to_hdf5()`.
+- `Verified`: `src/main.f90::compute_stage_fluxes` is the spatial-operator hub: `fill_ghost_cells()` -> `compute_gradients()` -> optional `apply_slope_limiter()` -> `reconstruction()` -> `thermal_pressure_check()` -> `compute_fluxes()` in x and y.
+
+## Shared State And Major Arrays
+- `Verified`: `src/mhd_init.f90` is the shared-state module. It holds mesh/time scalars, primitive-like cell-centered state (`rho`, `vx`, `vy`, `P`, `Bx`, `By`), face-centered magnetic state (`b_x`, `b_y`), conserved state (`Mass`, `Momx`, `Momy`, `Energy`), ghost-padded arrays, gradients, reconstructed face states, flux arrays, diagnostics, and snapshot buffers (`rho_all`, `P_all`, `Bx_all`, `By_all`, `Vx_all`, `Vy_all`, `time_all`).
+- `Verified`: Conserved quantities are cell-integrated, not densities: `Mass = rho*vol`, `Momx = rho*vx*vol`, `Momy = rho*vy*vol`, `Energy = (internal + kinetic + magnetic)*vol`. This matches `src/mhd_flux.f90::update_conserved`, which updates with `dt*dx` face-flux differences rather than `dt/dx`.
+- `Verified`: Magnetic state is represented three ways: `Az` during initialization, face-centered `b_x/b_y` for constrained transport, and cell-centered `Bx/By` recovered by `src/mhd_field_ops.f90::average_face_to_cell_B` for primitive recovery and Riemann solves.
+- `Verified`: The in-memory variable `P` is total pressure, not thermal pressure. Setup routines add magnetic pressure after constructing `B`; `src/mhd_change_states.f90::get_primitive` returns total pressure; `src/main.f90::main` subtracts `0.5*(Bx^2+By^2)` before writing `/P` to HDF5. `tests/structural/test_structural.py` treats the written `/P` dataset as thermal pressure.
+- `Inferred`: `inv_rho` is declared as an allocatable module array in `mhd_init` but is not explicitly allocated in `initialize_variables()`. The current source appears to rely on allocatable assignment in `src/main.f90::main` when `inv_rho = 1.0d0 / rho`.
+- `Inferred`: `xlin_node`, `v_x`, `v_y`, `Nsnap`, `io`, and `cf_max` appear vestigial or currently unused in the inspected runtime path.
 
 ## Problem Setup Surface
-- `Verified`: `problem_type` is parsed in `mhd_init.f90` with values `1=Orszag-Tang`, `2=Kelvin-Helmholtz`, `3=Field Loop`, `4=Rotor`, `5=Monte Carlo / GRF`.
-- `Verified`: Problem-specific setup routines live in `mhd_init.f90`.
-- `Verified`: Boundary-condition defaults for each built-in problem are set in those setup routines, not in the README.
+- `Verified`: `src/mhd_init.f90::get_user_options` parses `./chimera <problem_type> <N> <seed> [output_path] [h5_filename] [target_M_s] [target_beta]`.
+- `Verified`: `problem_type` values are `1=Orszag-Tang`, `2=Kelvin-Helmholtz`, `3=Field Loop`, `4=Rotor`, `5=Monte Carlo / GRF`; `src/mhd_init.f90::initialize_problem` dispatches to `setup_OT_vortex`, `setup_KH_instab`, `setup_FL_advec`, `setup_rotor`, or `setup_Monte_Carlo`.
+- `Verified`: Built-in boundary-condition defaults come from the setup routines, not from README prose: OT, KH, field loop, and GRF set all sides periodic; rotor sets all sides outflow.
+- `Verified`: `src/mhd_init.f90::setup_Monte_Carlo` seeds the RNG, samples `gamma/M_s/beta` through `sample_physics_parameters`, then calls `setup_GRF_fields`, which builds divergence-free velocity and magnetic fields from GRFs and stores realized `gamma_actual`, `M_s_actual`, and `beta_actual`.
 
-## Tests As Behavioral Evidence
-- `Verified`: `tests/conftest.py` builds the main executable with `make all` for pytest-driven runs.
-- `Verified`: `tests/structural/test_structural.py` defines the expected HDF5 field names, snapshot/time consistency, and the meaning of the `/P` dataset.
-- `Verified`: `tests/physics/test_physics.py` and `tests/physics/test_rk3.py` encode mass-conservation, positivity, field-loop convergence, SSP/RK3, and energy-behavior expectations.
-- `Verified`: `tests/stress/test_stress.py` encodes GRF completion and high-Mach / low-beta robustness expectations.
-- `Verified`: `tests/validation/test_validation.py` protects `tests/validation/ot_reference.h5` with a checksum guard and defines published-bound and convergence checks.
+## Module Responsibilities And Public Procedures
+- `Verified`: `src/mhd_field_ops.f90` is `private` by default and publicly exposes `compute_curl_2d`, `compute_divB`, and `average_face_to_cell_B`.
+- `Verified`: `src/mhd_change_states.f90` is `private` by default and publicly exposes `get_conserved`, `get_primitive`, and `apply_conserved_floors`.
+- `Verified`: `src/mhd_derivatives.f90` is `private` by default and publicly exposes `compute_gradients`, `apply_slope_limiter`, `reconstruction`, and `thermal_pressure_check`.
+- `Verified`: `src/mhd_flux.f90` is `private` by default and publicly exposes `update_conserved`, `constrained_transport`, and `compute_fluxes`; `compute_fluxes` dispatches to private `rusanov_flux`, `hlle_flux`, or `hlld_flux` based on `mhd_config::riemann_solver`.
+- `Verified`: `src/mhd_bc.f90` is `private` by default and publicly exposes `fill_ghost_cells`; `fill_corners` and `corner_val` remain private helpers.
+- `Verified`: `src/mhd_write_h5.f90` is `private` by default and publicly exposes only `write_prims_to_hdf5`.
 
-## Scripts
-- `Verified`: `scripts/run_tests.py` is the canonical unified test runner and maps user-facing flags to the repo’s test suites.
-- `Verified`: `scripts/run_mhd.py` is a local simulation-and-plot helper that expects an existing executable and may delete `outputs/*.h5` before a fresh run.
-- `Verified`: `scripts/run_mhd_MC.py` is a Monte Carlo batch runner for `problem_type=5`.
+## Allocation Ownership
+- `Verified`: `src/mhd_init.f90::initialize_variables` allocates nearly all persistent solver and output arrays.
+- `Verified`: `src/main.f90::main` allocates SSP-RK3 backup arrays (`Mass_0`, `Momx_0`, `Momy_0`, `Energy_0`, `bx_0`, `by_0`) and late-stage trimmed output arrays before HDF5 writeout.
+- `Verified`: `src/mhd_init.f90::setup_Monte_Carlo`, `generate_GRF`, and `setup_GRF_fields` allocate and deallocate their own local scratch arrays (`rng_seed`, Fourier buffers, GRF work arrays).
+- `Verified`: `src/main.f90::main` explicitly deallocates `X`, `Y`, `xlin`, `Az`, trimmed output arrays, and the RK3 backup arrays. There is no centralized teardown for the module-level persistent solver arrays, so they live until process exit.
 
-## Trust Notes
-- `Verified`: The README contains useful orientation, but not every claim matches the current code exactly. Example: the boundary-condition value table in `README.md` disagrees with `src/mhd_config.f90`.
-- `Inferred`: Future changes should treat source and tests as the higher-confidence record when documentation and implementation diverge.
-- `Unknown`: The intended home for additional utility scripts mentioned in the README is unclear; see [open_questions.md](open_questions.md).
+## Tests As Evidence
+- `Verified`: `tests/conftest.py` builds the main executable with `make all` for pytest-driven suites and provides the `run_sim` and `ot_128_h5` fixtures.
+- `Verified`: `tests/fortran/test_change_states.f90`, `test_field_ops.f90`, and `test_bcs.f90` directly cover state conversion/floor behavior, periodic/outflow ghost semantics, and exact `div(curl)` plus gradient accuracy.
+- `Verified`: `tests/structural/test_structural.py` defines the expected HDF5 field names, snapshot/time consistency, parameter datasets, and the thermal-pressure meaning of `/P`.
+- `Verified`: `tests/physics/test_physics.py` and `tests/physics/test_rk3.py` are the main end-to-end coverage of periodic mass conservation, positivity, field-loop error reduction, SSP/RK3 behavior, and OT energy trends.
+- `Verified`: `tests/stress/test_stress.py` is the only suite that exercises the Monte Carlo / GRF path and the extra CLI overrides `target_M_s` and `target_beta`.
+- `Verified`: `tests/validation/test_validation.py` protects `tests/validation/ot_reference.h5` with a SHA-256 checksum guard and defines OT published-bound and convergence checks.
+
+## Known Ambiguities
+- `Unknown`: `M_s_actual` and `beta_actual` are always written to HDF5, but the inspected source only assigns them in `src/mhd_init.f90::setup_GRF_fields`. Their intended semantics for problem types `1-4` are therefore unresolved from source inspection alone.
+- `Unknown`: `BC_FIXED` and `BC_INFLOW` exist in `src/mhd_bc.f90::fill_ghost_cells`, but no built-in problem uses them and no current call site passes `f_ambient`.
+- `Verified`: README is a lower-confidence source than implementation/tests when they disagree. Current examples include the boundary-condition value table and the missing `scripts/convert_athena_to_reference.py`; see [open_questions.md](open_questions.md).
