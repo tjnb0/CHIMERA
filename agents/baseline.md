@@ -83,27 +83,40 @@ This page separates commands that are documented by the repository from what was
 - `Verified`: Command `find obj mod tests/fortran -maxdepth 1 -type f 2>/dev/null | sort`; working directory `/Users/franciscoholguin/Documents/Research/AIMHD/CHIMERA`; exit `0`; result after `make clean` showed only the checked-in Fortran source files; generated or modified files: none beyond reporting state; failure class: not applicable.
 - `Verified`: Command `git ls-files --others --ignored --exclude-standard`; working directory `/Users/franciscoholguin/Documents/Research/AIMHD/CHIMERA`; exit `0`; result after `make clean` again showed only `.DS_Store`; generated or modified files: none; failure class: not applicable.
 
+## Repair And Smoke Run
+- `Verified`: After the clean `codex/dev` safety checks passed, the authorized task branch `codex/fix/macos-smoke-run` was created successfully.
+- `Verified`: `gfortran -v` from Homebrew GCC `13.1.0` reported `--with-sysroot=/Library/Developer/CommandLineTools/SDKs/MacOSX12.sdk`, while `ls -ld /Library/Developer/CommandLineTools/SDKs/MacOSX12.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` showed that `MacOSX12.sdk` no longer existed and `MacOSX.sdk` pointed at `MacOSX26.2.sdk`.
+- `Verified`: A minimal hello-world program failed with `ld: library 'System' not found` under GCC `13.1.0`, but the same probe linked and ran immediately when passed `-isysroot "$(xcrun --sdk macosx --show-sdk-path)"`. This isolated the original linker failure to the compiler's stale baked-in sysroot, not to missing Command Line Tools.
+- `Verified`: Homebrew `4.4.8` initially rejected macOS `26.3.1` as unsupported. Command-local `HOMEBREW_FAKE_MACOS=15.0` was sufficient to use Homebrew without editing shell startup files.
+- `Verified`: `HOMEBREW_FAKE_MACOS=15.0 HOMEBREW_NO_AUTO_UPDATE=1 /opt/homebrew/bin/brew upgrade gcc` upgraded the compiler from `13.1.0` to `14.2.0_1`. The command was interrupted after `gcc` completed because Homebrew began upgrading unrelated dependents, which was outside task scope.
+- `Verified`: After the upgrade, `gfortran --version` reported `GNU Fortran (Homebrew GCC 14.2.0_1) 14.2.0`, `gfortran -print-sysroot` reported `/Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk`, and a plain hello-world program compiled, linked, and ran without manual sysroot overrides.
+- `Verified`: `HOMEBREW_FAKE_MACOS=15.0 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 /opt/homebrew/bin/brew install hdf5` installed `hdf5 1.14.5` plus `libaec`.
+- `Verified`: `which -a h5fc` then returned `/opt/homebrew/bin/h5fc`, and `h5fc -showconfig` reported Fortran support ON with `/opt/homebrew/bin/gfortran 14.2.0`.
+- `Verified`: A minimal temporary `use hdf5` program compiled with `h5fc`, ran successfully, created `/private/tmp/chimera_hdf5_probe.OzQCJh/probe.h5`, and `h5dump -n` showed a readable root group.
+- `Verified`: A repository-local virtual environment was created at `.venv`, `.gitignore` was updated to ignore `.venv/`, and `.venv/bin/python -m pip install pytest numpy h5py matplotlib` succeeded.
+- `Verified`: `.venv/bin/python -c "import pytest, numpy, h5py, matplotlib; print('Python dependencies OK')"` printed `Python dependencies OK`.
+- `Verified`: `make tests FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''` and `make all FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''` both succeeded without tracked build-system changes.
+- `Verified`: The direct Fortran unit-test executables `tests/fortran/test_change_states`, `tests/fortran/test_field_ops`, and `tests/fortran/test_bcs` all ran successfully and exited `0`.
+- `Verified`: The first controlled solver run `OMP_NUM_THREADS=1 ./chimera 1 32 0 /private/tmp/chimera_smoke_run.sV3pss/output/ smoke_ot_n32.h5` completed in `0.328281` seconds, exited `0`, printed progress through `t = 1.000`, and kept the reported average `|divB|` below `1.2807E-14`.
+- `Verified`: The smoke run produced `/private/tmp/chimera_smoke_run.sV3pss/output/smoke_ot_n32.h5` with size `5167232` bytes.
+- `Verified`: A one-off `.venv/bin/python` + `h5py` verifier opened that HDF5 file, confirmed root groups `Bx, By, P, Vx, Vy, parameters, rho, time`, confirmed `100` snapshots per field, confirmed `(32, 32)` snapshot shapes, confirmed finite values throughout, confirmed positive `rho` and thermal `P`, confirmed strictly increasing times from `0.01` to `1.0`, and confirmed readable finite `parameters/gamma`, `parameters/M_s`, and `parameters/beta`.
+- `Verified`: `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all `3` Fortran unit tests and all `9` structural pytest cases.
+
 ## Commands Verified On This Machine
-- `Verified`: Git safety checks passed on `codex/dev`, and the branch descends from `codex/dev`.
-- `Verified`: The local shell exposed Homebrew `gfortran` 13.1.0 and Homebrew `python3` 3.11.4 on macOS 26.3.1 arm64.
-- `Verified`: OpenMP preprocessing support is present (`_OPENMP 201511`), but both a hello-world probe and an OpenMP probe failed at link time with `ld: library 'System' not found`.
-- `Verified`: No HDF5 Fortran wrapper, library metadata, or `hdf5.mod` installation was discoverable from `PATH`, `pkg-config`, `/opt/homebrew`, or `/usr/local`.
-- `Verified`: The repo's real `make tests` path exercises plain Fortran compilation first and, on this machine, fails at the test-executable link step.
-- `Verified`: The repo's real `make all` and `python3 scripts/run_tests.py --structural` paths both fail earlier at `src/mhd_write_h5.f90` because `hdf5.mod` is unavailable and the `Makefile` points at `/usr/lib64`.
-- `Verified`: `make clean` restored the workspace to the pre-audit practical state aside from the pre-existing ignored `.DS_Store`.
+- `Verified`: Git safety checks passed before work, the task branch `codex/fix/macos-smoke-run` descends from `codex/dev`, and no pre-existing tracked worktree changes were overwritten.
+- `Verified`: The current working native compiler/linker pair is Homebrew `gfortran 14.2.0_1`, and the current working HDF5 Fortran wrapper is Homebrew `h5fc` from `hdf5 1.14.5`.
+- `Verified`: A plain temporary Fortran hello-world executable and a temporary `use hdf5` executable both compile, link, run, and write output successfully on this machine.
+- `Verified`: The Python test environment now works from `/Users/franciscoholguin/Documents/Research/AIMHD/CHIMERA/.venv`.
+- `Verified`: CHIMERA now builds successfully on this machine with command-line overrides and no tracked Makefile changes: `make tests FC=h5fc ... HDF5_LIBS=''` and `make all FC=h5fc ... HDF5_LIBS=''`.
+- `Verified`: All three Fortran unit tests pass, the first `N=32` Orszag-Tang smoke run completes successfully, its HDF5 output passes structural and basic numerical checks, and `scripts/run_tests.py --structural` passes when invoked with the same build overrides via `MAKEFLAGS=-e`.
 
 ## Commands Not Yet Verified Here
-- `Unknown`: No `chimera` executable was produced successfully on this machine during this audit.
-- `Unknown`: No Fortran unit-test executable ran successfully on this machine during this audit.
-- `Unknown`: No pytest suite ran successfully on this machine during this audit because the Python dependencies are absent and the build phase fails first.
-- `Unknown`: No direct binary smoke test (`./chimera ...`) was attempted because the executable never built.
-- `Unknown`: `python scripts/run_mhd.py` was not executed because it deletes existing `outputs/*.h5` when `run_new_sim = True` and requires a successful build first.
-- `Unknown`: `python scripts/run_mhd_MC.py` was not executed because it is a long-running batch helper (`N_RUNS = 1000`) and requires a successful build first.
-- `Unknown`: `python3 scripts/run_tests.py --physics`, `--stress`, `--validation`, and `--all` were not run because cheaper prerequisites already failed, and the slower suites would not add new signal until the toolchain and HDF5 setup are fixed.
+- `Unknown`: `python scripts/run_mhd.py` was not executed because it deletes existing `outputs/*.h5` when `run_new_sim = True`, which makes it a poor first controlled smoke helper.
+- `Unknown`: `python scripts/run_mhd_MC.py` was not executed because it is a long-running batch helper (`N_RUNS = 1000`) and is outside smoke-test scope.
+- `Unknown`: `python3 scripts/run_tests.py --physics`, `--stress`, `--validation`, and `--all` were not run in this task because the goal was the first reproducible end-to-end smoke run, not the broader or slower suites.
 
 ## Practical Implications
-- `Verified`: Future agents should not claim that CHIMERA builds or tests pass on this machine; no documented build or test command completed successfully during this audit.
-- `Verified`: The first blocking layer is environment/toolchain: Homebrew `gfortran` can compile objects but cannot currently link executables on this machine.
-- `Verified`: The second blocking layer is dependency setup and portability: HDF5 Fortran bindings are not installed or not discoverable, and the `Makefile` assumes Linux-style `/usr/lib64` paths.
-- `Verified`: The Python test surface is also unavailable in the audited interpreter because `pytest`, `numpy`, `h5py`, and `matplotlib` are all missing.
-- `Inferred`: Once the linker and HDF5 setup are addressed, `make tests` remains the cheapest real command for rechecking the base Fortran toolchain before retrying `make all` and the pytest-driven suites.
+- `Verified`: The first reproducible, end-to-end CHIMERA smoke run has now been established on this Apple Silicon macOS machine.
+- `Verified`: The original `ld: library 'System' not found` failure came from an outdated Homebrew GCC whose built-in sysroot pointed at a removed `MacOSX12.sdk`.
+- `Verified`: The remaining repo portability issue is build configuration rather than numerical behavior: the checked-in `Makefile` still encodes Linux-oriented include/library paths, so macOS builds currently rely on `h5fc` plus command-line or `MAKEFLAGS=-e` overrides.
+- `Verified`: The HDF5 writer path, direct solver smoke run, and structural suite all work once the compiler, HDF5 package, and local Python environment are repaired.

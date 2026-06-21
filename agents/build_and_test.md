@@ -14,6 +14,97 @@ See [baseline.md](baseline.md) for machine-specific audit history. This page map
 - `Verified`: The non-Windows branch assumes POSIX shell semantics (`rm`, `mkdir -p`, shell `if [ -d ... ]`) and creates `obj/`, `mod/`, and `outputs/` as needed.
 - `Inferred`: The hard-coded include/library paths make the default build Linux-oriented rather than portable-by-default.
 
+## macOS First Simulation
+- `Verified`: The following workflow was executed successfully on 2026-06-20 on Apple Silicon macOS `26.3.1` (`Darwin 25.3.0 arm64`).
+- `Verified`: Homebrew `4.4.8` on this machine did not recognize macOS `26.3.1`, so package operations required a command-local compatibility override: `HOMEBREW_FAKE_MACOS=15.0`.
+- `Verified`: The working native compiler toolchain is Homebrew `gfortran` `14.2.0_1` and Homebrew `h5fc` from `hdf5 1.14.5`.
+
+Required Homebrew packages on this machine:
+
+```bash
+HOMEBREW_FAKE_MACOS=15.0 HOMEBREW_NO_AUTO_UPDATE=1 /opt/homebrew/bin/brew upgrade gcc
+HOMEBREW_FAKE_MACOS=15.0 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 /opt/homebrew/bin/brew install hdf5
+```
+
+Required Python setup:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest numpy h5py matplotlib
+.venv/bin/python -c "import pytest, numpy, h5py, matplotlib; print('Python dependencies OK')"
+```
+
+Verified working build commands:
+
+```bash
+make clean
+make tests FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''
+make all   FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''
+```
+
+Verified Fortran unit-test commands:
+
+```bash
+tests/fortran/test_change_states
+tests/fortran/test_field_ops
+tests/fortran/test_bcs
+```
+
+Verified first smoke-run command:
+
+```bash
+tmproot=$(mktemp -d /private/tmp/chimera_smoke_run.XXXXXX)
+outdir="$tmproot/output"
+mkdir -p "$outdir"
+OMP_NUM_THREADS=1 ./chimera 1 32 0 "$outdir/" smoke_ot_n32.h5
+```
+
+Verified one-off HDF5 verification command:
+
+```bash
+export OUTFILE=/private/tmp/chimera_smoke_run.sV3pss/output/smoke_ot_n32.h5
+.venv/bin/python - <<'PY'
+import h5py, math, numpy as np, os
+path = os.environ["OUTFILE"]
+fields = ["rho", "P", "Bx", "By", "Vx", "Vy"]
+with h5py.File(path, "r") as f:
+    snap_counts = {}
+    for field in fields:
+        keys = sorted(f[field].keys(), key=lambda k: int(k.replace("SNAPSHOT", "")))
+        first = np.array(f[field][keys[0]])
+        last = np.array(f[field][keys[-1]])
+        assert first.shape == (32, 32)
+        assert last.shape == (32, 32)
+        assert np.isfinite(first).all() and np.isfinite(last).all()
+        if field in ("rho", "P"):
+            assert first.min() > 0.0
+            assert last.min() > 0.0
+        snap_counts[field] = len(keys)
+    times = np.array(f["time/sim_time"])
+    assert len(times) >= 1
+    assert np.isfinite(times).all()
+    assert np.all(np.diff(times) >= 0)
+    assert times[-1] > 0.0
+    assert len(set(snap_counts.values())) == 1
+    assert snap_counts["rho"] == len(times)
+    params = {name: np.array(f[f"parameters/{name}"]).reshape(-1)[0]
+              for name in ("gamma", "M_s", "beta")}
+    assert all(math.isfinite(float(v)) for v in params.values())
+print("verification=OK")
+PY
+```
+
+Verified structural-suite command with the same build override forced into nested `make` calls:
+
+```bash
+FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural
+```
+
+Required environment variables for this machine:
+- `HOMEBREW_FAKE_MACOS=15.0` for Homebrew package commands.
+- `OMP_NUM_THREADS=1` for the first deterministic smoke run.
+- `MAKEFLAGS=-e` only when invoking `scripts/run_tests.py`, so its internal `make` calls honor the working `FC`, `FFLAGS`, and `HDF5_LIBS` overrides.
+
 ## Canonical Test Entry Points
 - `Verified`: `python3 scripts/run_tests.py`
 - `Verified`: `python3 scripts/run_tests.py --structural`
@@ -61,5 +152,9 @@ See [baseline.md](baseline.md) for machine-specific audit history. This page map
 - `Verified`: `scripts/run_mhd_MC.py` is a batch driver with `N_RUNS = 1000` by default and writes many `outputs/mc_run_<seed>.h5` files.
 
 ## Current Verification Status
-- `Verified`: During this documentation pass, the build graph and runner behavior were verified from `Makefile`, `scripts/run_tests.py`, source inspection, `make -n all`, `make -n tests`, `python3 scripts/run_tests.py --help`, and the reference-file checksum.
-- `Unknown`: No real `make`, `make tests`, `python3 scripts/run_tests.py`, or direct `pytest` execution was performed in this read-only pass, so toolchain availability and runtime success on this machine remain unresolved here.
+- `Verified`: On 2026-06-20, the native toolchain was repaired on this machine by upgrading Homebrew `gcc` to `14.2.0_1`, installing Homebrew `hdf5 1.14.5`, and verifying both a plain hello-world Fortran executable and a minimal `use hdf5` executable that created a readable HDF5 file.
+- `Verified`: A repo-local virtual environment at `.venv` was created successfully, and `pytest`, `numpy`, `h5py`, and `matplotlib` all imported from `.venv/bin/python`.
+- `Verified`: `make tests` and `make all` both succeeded on this machine with the command-line override `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''`.
+- `Verified`: The three direct Fortran unit-test executables all passed.
+- `Verified`: A bounded first smoke run of `./chimera 1 32 0 ...` completed successfully with `OMP_NUM_THREADS=1`, wrote `100` snapshots to HDF5, and kept the reported average `|divB|` at about `1e-14`.
+- `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all three Fortran executables and `9` structural pytest cases.

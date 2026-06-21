@@ -22,6 +22,7 @@ outputs/
 !/tests/validation/ot_reference.h5
 
 # Python
+.venv/
 __pycache__/
 *.pyc 
 *.pyo 
