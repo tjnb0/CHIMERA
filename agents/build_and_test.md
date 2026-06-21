@@ -100,6 +100,12 @@ Verified structural-suite command with the same build override forced into neste
 FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural
 ```
 
+Verified formal OT convergence command on this machine:
+
+```bash
+FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e OMP_NUM_THREADS=1 .venv/bin/python -m pytest -vv -s --basetemp=outputs/ot_validation_demo/pytest_convergence tests/validation/test_validation.py::TestOTConvergence::test_convergence
+```
+
 Required environment variables for this machine:
 - `HOMEBREW_FAKE_MACOS=15.0` for Homebrew package commands.
 - `OMP_NUM_THREADS=1` for the first deterministic smoke run.
@@ -158,3 +164,4 @@ Required environment variables for this machine:
 - `Verified`: The three direct Fortran unit-test executables all passed.
 - `Verified`: A bounded first smoke run of `./chimera 1 32 0 ...` completed successfully with `OMP_NUM_THREADS=1`, wrote `100` snapshots to HDF5, and kept the reported average `|divB|` at about `1e-14`.
 - `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all three Fortran executables and `9` structural pytest cases.
+- `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e OMP_NUM_THREADS=1 .venv/bin/python -m pytest -vv -s --basetemp=outputs/ot_validation_demo/pytest_convergence tests/validation/test_validation.py::TestOTConvergence::test_convergence` passed in `90.81` pytest seconds / `91.08` wall-clock seconds, with self-convergence rates `1.296646` for `rho` and `1.157795` for `P`, and monotonically decreasing Athena++ L2 errors from `N=64 -> 128 -> 256` for both fields.

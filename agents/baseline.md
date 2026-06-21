@@ -102,6 +102,14 @@ This page separates commands that are documented by the repository from what was
 - `Verified`: A one-off `.venv/bin/python` + `h5py` verifier opened that HDF5 file, confirmed root groups `Bx, By, P, Vx, Vy, parameters, rho, time`, confirmed `100` snapshots per field, confirmed `(32, 32)` snapshot shapes, confirmed finite values throughout, confirmed positive `rho` and thermal `P`, confirmed strictly increasing times from `0.01` to `1.0`, and confirmed readable finite `parameters/gamma`, `parameters/M_s`, and `parameters/beta`.
 - `Verified`: `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all `3` Fortran unit tests and all `9` structural pytest cases.
 
+## Formal OT Convergence Run
+- `Verified`: On 2026-06-21, the build prerequisite `make all FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''` succeeded again on this machine with `OMP_NUM_THREADS=1`.
+- `Verified`: The direct formal convergence command `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e OMP_NUM_THREADS=1 .venv/bin/python -m pytest -vv -s --basetemp=outputs/ot_validation_demo/pytest_convergence tests/validation/test_validation.py::TestOTConvergence::test_convergence` passed as `1 passed in 90.81s (0:01:30)` with `/usr/bin/time -p` wall time `91.08` seconds and exit status `0`.
+- `Verified`: That formal pytest node generated `outputs/ot_validation_demo/pytest_convergence/test_convergence0/ot_conv_N64.h5` (`19912832` bytes), `ot_conv_N128.h5` (`78895232` bytes), and `ot_conv_N256.h5` (`314824832` bytes); the validation helpers selected the exact `t = 0.500000` snapshot from all three files.
+- `Verified`: Using the exact helper definitions from `tests/validation/test_validation.py`, self-convergence against block-averaged `N=256` passed for both fields: `rho` L2(`64`) = `2.260501564149e-02`, L2(`128`) = `9.201854258834e-03`, rate = `1.296646`; `P` L2(`64`) = `2.445116501408e-02`, L2(`128`) = `1.095893740521e-02`, rate = `1.157795`.
+- `Verified`: Convergence toward the committed Athena++ reference also decreased monotonically for both fields: `rho` L2(`64`,`128`,`256`) = `2.776619697768e-02`, `1.504072389378e-02`, `7.768377732087e-03`; `P` L2(`64`,`128`,`256`) = `3.187933178118e-02`, `1.837066432155e-02`, `9.775244813583e-03`.
+- `Verified`: `shasum -a 256 tests/validation/ot_reference.h5` returned `45e66217f6a81bae0831f8201b0cf6b10cdd75df3b5ecfd24c1e7899b5e92b5d`, matching `REFERENCE_SHA256` in `tests/validation/test_validation.py`.
+
 ## Commands Verified On This Machine
 - `Verified`: Git safety checks passed before work, the task branch `codex/fix/macos-smoke-run` descends from `codex/dev`, and no pre-existing tracked worktree changes were overwritten.
 - `Verified`: The current working native compiler/linker pair is Homebrew `gfortran 14.2.0_1`, and the current working HDF5 Fortran wrapper is Homebrew `h5fc` from `hdf5 1.14.5`.
@@ -109,11 +117,12 @@ This page separates commands that are documented by the repository from what was
 - `Verified`: The Python test environment now works from `/Users/franciscoholguin/Documents/Research/AIMHD/CHIMERA/.venv`.
 - `Verified`: CHIMERA now builds successfully on this machine with command-line overrides and no tracked Makefile changes: `make tests FC=h5fc ... HDF5_LIBS=''` and `make all FC=h5fc ... HDF5_LIBS=''`.
 - `Verified`: All three Fortran unit tests pass, the first `N=32` Orszag-Tang smoke run completes successfully, its HDF5 output passes structural and basic numerical checks, and `scripts/run_tests.py --structural` passes when invoked with the same build overrides via `MAKEFLAGS=-e`.
+- `Verified`: The formal validation node `tests/validation/test_validation.py::TestOTConvergence::test_convergence` now passes directly on this machine with `FC=h5fc`, `MAKEFLAGS=-e`, and `OMP_NUM_THREADS=1`, including both the self-convergence `rate > 1.0` checks and the monotonic convergence-toward-Athena++ checks.
 
 ## Commands Not Yet Verified Here
 - `Unknown`: `python scripts/run_mhd.py` was not executed because it deletes existing `outputs/*.h5` when `run_new_sim = True`, which makes it a poor first controlled smoke helper.
 - `Unknown`: `python scripts/run_mhd_MC.py` was not executed because it is a long-running batch helper (`N_RUNS = 1000`) and is outside smoke-test scope.
-- `Unknown`: `python3 scripts/run_tests.py --physics`, `--stress`, `--validation`, and `--all` were not run in this task because the goal was the first reproducible end-to-end smoke run, not the broader or slower suites.
+- `Unknown`: `python3 scripts/run_tests.py --physics`, `--stress`, `--validation`, and `--all` were not run end-to-end in these tasks; only the single formal validation node `tests/validation/test_validation.py::TestOTConvergence::test_convergence` was run directly.
 
 ## Practical Implications
 - `Verified`: The first reproducible, end-to-end CHIMERA smoke run has now been established on this Apple Silicon macOS machine.
