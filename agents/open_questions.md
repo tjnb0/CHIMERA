@@ -1,7 +1,7 @@
 # Open Questions
 
 - `Unknown`: What should `parameters/M_s` and `parameters/beta` mean for problem types `1-4`? `src/main.f90::main` always writes them, but the inspected source only assigns `M_s_actual` and `beta_actual` inside `src/mhd_init.f90::setup_GRF_fields` for `problem_type=5`.
-- `Unknown`: Is `BC_FIXED` / `BC_INFLOW` intended to be real runtime functionality or only partial future plumbing? `src/mhd_bc.f90::fill_ghost_cells` supports those branches, but no built-in problem uses them and the main loop never passes an `f_ambient` field.
+- `Unknown`: Should future work support nonuniform or oblique prescribed inflow states, or is the current tested contract intentionally limited to uniform primitive inflow with the magnetic field aligned to x? This task only verifies the aligned-field wind-tunnel case.
 - `Unknown`: Should `src/mhd_change_states.f90::apply_conserved_floors` implement the standalone magnetic-energy clamp described in its comments, or should the comments/docs be corrected to reflect the current behavior of mass flooring plus momentum capping only?
 - `Unknown`: Which compile-time alternatives are actually supported versus merely present in source? The current automated evidence covers only the default `Rusanov + MC + slope limiting + MOOD` build, not `HLLE`, `HLLD`, `Van Leer`, or the no-limiter / no-MOOD branches.
 - `Unknown`: Should the tracked build configuration eventually become portable-by-default across Linux and macOS, or is the intended support model to keep using external overrides such as `FC=h5fc`, custom `FFLAGS`, empty `HDF5_LIBS`, and `MAKEFLAGS=-e` for non-Linux environments? The first macOS smoke run succeeded with overrides and without Makefile edits, but the checked-in defaults still point at `/usr/lib64`.

@@ -28,6 +28,7 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - [build_and_test.md](build_and_test.md): canonical build/test commands and suite behavior.
 - [baseline.md](baseline.md): what is documented by the repo versus what was actually checked on this machine.
 - [scientific_contract.md](scientific_contract.md): behaviors and artifacts that future work must preserve unless explicitly authorized.
+- [wind_tunnel_problem.md](wind_tunnel_problem.md): nominal ram-pressure wind-tunnel setup, commands, diagnostics, and current limits.
 - [development_workflow.md](development_workflow.md): branch policy and task-branch verification workflow.
 - [lessons_learned.md](lessons_learned.md): small set of reusable findings discovered while working in this repo.
 - [open_questions.md](open_questions.md): unresolved matters that should not be guessed at.

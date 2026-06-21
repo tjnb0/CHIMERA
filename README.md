@@ -98,7 +98,7 @@ by an ideal equation of state with adiabatic index gamma.
 
 ## Test Problems
 
-CHIMERA has five built-in initial conditions selected via command-line:
+CHIMERA has six built-in initial conditions selected via command-line:
 
 | `problem_type` | Problem | BCs | Physics tested |
 |:-:|---------|-----|----------------|
@@ -107,6 +107,7 @@ CHIMERA has five built-in initial conditions selected via command-line:
 | 3 | **Field-loop advection** | Periodic | Accuracy of CT scheme; passive advection of a magnetic flux tube |
 | 4 | **MHD rotor** | Outflow (all sides) | High-density rotating disk; torsional Alfven waves, open boundaries |
 | 5 | **Monte Carlo / GRF ensemble** | Periodic | Statistical studies of compressible MHD turbulence with randomized ICs |
+| 6 | **Ram-pressure wind tunnel** | xlo outflow, xhi inflow, y periodic | Mixed-boundary MHD inflow interacting with an overdense cloud |
 
 ---
 
@@ -115,13 +116,15 @@ CHIMERA has five built-in initial conditions selected via command-line:
 ```
 .
 |-- src/
-|   |-- main.f90                 - Time loop (SSP-RK3 stages), CFL timestep,
-|   |                              I/O scheduling, outflow boundary flux correction
+|   |-- main.f90                 - CLI entrypoint, setup orchestration,
+|   |                              HDF5 writeout
 |   |-- mhd_config.f90           - Global parameters (N, tEnd, CFL, floors,
 |   |                              Riemann solver selection, slope limiter
 |   |                              selection, BC type constants)
-|   |-- mhd_init.f90             - Array allocation, grid setup, all five
+|   |-- mhd_init.f90             - Array allocation, grid setup, all six
 |   |                              initial conditions including GRF generation
+|   |-- mhd_driver.f90           - SSP-RK3 time loop, CFL timestep,
+|   |                              diagnostics, outflow boundary flux correction
 |   |-- mhd_bc.f90               - Ghost-cell BC module: fills (N+2)x(N+2)
 |   |                              padded arrays for each primitive field
 |   |-- mhd_change_states.f90    - Primitive <-> conserved variable conversion;
@@ -196,6 +199,9 @@ Edit the `Makefile` to point to your HDF5 installation if needed.
 
 # MHD Rotor with outflow BCs
 ./chimera 4 $grid_size 0 ./outputs/ rotor.h5
+
+# Ram-pressure wind tunnel with overdense cloud
+./chimera 6 $grid_size 0 ./outputs/ wind_tunnel_cloud.h5
 
 # Monte Carlo ensemble (100 runs)
 for seed in $(seq 1 100); do
@@ -282,8 +288,8 @@ Available types defined in `mhd_config.f90`:
 | Constant | Value | Behaviour |
 |----------|-------|-----------|
 | `BC_PERIODIC` | 1 | Circular wrap |
-| `BC_OUTFLOW` | 2 | Zero-gradient outflow |
-| `BC_FIXED` | 3 | Prescribed ambient state via `f_ambient` argument |
+| `BC_FIXED` | 2 | Prescribed ambient state via `f_ambient` argument |
+| `BC_OUTFLOW` | 3 | Zero-gradient outflow |
 | `BC_INFLOW` | 4 | Driven inflow (e.g., Coronal Mass Ejections) |
 
 ---

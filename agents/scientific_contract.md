@@ -4,26 +4,26 @@ This page records solver behaviors, data semantics, and protected artifacts that
 
 ## Protected External Surface
 - `Verified`: The solver CLI is `./chimera <problem_type> <N> <seed> [output_path] [h5_filename] [target_M_s] [target_beta]`, parsed by `src/mhd_init.f90::get_user_options`.
-- `Verified`: `problem_type` values `1..5` select Orszag-Tang, Kelvin-Helmholtz, field-loop advection, rotor, and Monte Carlo / GRF setups through `src/mhd_init.f90::initialize_problem`.
+- `Verified`: `problem_type` values `1..6` select Orszag-Tang, Kelvin-Helmholtz, field-loop advection, rotor, Monte Carlo / GRF, and the ram-pressure wind-tunnel setup through `src/mhd_init.f90::initialize_problem`.
 - `Verified`: The solver writes one HDF5 file per run through `src/mhd_write_h5.f90::write_prims_to_hdf5`.
 
 ## State Definitions Future Work Must Preserve
 - `Verified`: The evolved conserved state is cell-integrated `Mass`, `Momx`, `Momy`, and `Energy`, not per-volume densities. `src/mhd_change_states.f90::get_conserved` defines `Mass = rho*vol`, `Mom = rho*v*vol`, and `Energy = [p_th/(gamma-1) + 0.5*rho|v|^2 + 0.5|B|^2]*vol`.
 - `Verified`: The magnetic field is evolved in face-centered form (`b_x`, `b_y`) and only averaged back to cell-centered `Bx`, `By` for primitive recovery and flux evaluation through `src/mhd_field_ops.f90::average_face_to_cell_B`.
-- `Verified`: The in-memory variable `P` is total pressure `p_th + 0.5*(Bx^2+By^2)`, not thermal pressure. This is a core semantic distinction used by `src/mhd_change_states.f90::get_primitive`, `src/main.f90::compute_stage_fluxes`, and the HDF5 writer path.
+- `Verified`: The in-memory variable `P` is total pressure `p_th + 0.5*(Bx^2+By^2)`, not thermal pressure. This is a core semantic distinction used by `src/mhd_change_states.f90::get_primitive`, `src/mhd_driver.f90::compute_stage_fluxes`, and the HDF5 writer path.
 - `Verified`: HDF5 `/P` is thermal pressure, because `src/main.f90::main` stores `P_all = P - 0.5*(Bx*Bx + By*By)` before calling `write_prims_to_hdf5`. `tests/structural/test_structural.py` treats that as contractual.
 - `Verified`: The solver is 2D in x and y only. The runtime state and flux routines include `rho`, `vx`, `vy`, `Bx`, and `By`, but no `vz` or `Bz`.
 - `Verified`: The code uses normalized problem data with `boxsize = 1.0d0` from `src/mhd_config.f90`; no unit-conversion layer exists in the inspected source.
 
 ## Numerical Algorithm Future Work Must Preserve
-- `Verified`: Time integration is SSP-RK3 with the standard Shu-Osher stage blends implemented in `src/main.f90::main`.
+- `Verified`: Time integration is SSP-RK3 with the standard Shu-Osher stage blends implemented in `src/mhd_driver.f90::run_simulation`.
 - `Verified`: `dt` is computed once per full step from `u^n` using `0.3 * min(dx / (c_f + |v|))`, then clipped to land on output times.
-- `Verified`: The spatial operator is the ordered sequence in `src/main.f90::compute_stage_fluxes`:
+- `Verified`: The spatial operator is the ordered sequence in `src/mhd_driver.f90::compute_stage_fluxes`:
   ghost-cell fill -> centered gradients -> optional slope limiting -> MUSCL face reconstruction -> MOOD-like face fallback -> thermal-pressure face check -> x/y Riemann solves.
 - `Verified`: Default compile-time choices are `RIEMANN_RUSANOV`, `LIMITER_MC`, `useSlopeLimiting=.true.`, and `fallback_2_MOOD=.true.` from `src/mhd_config.f90`. The test suite is primarily evidence for this default configuration.
 - `Verified`: `src/mhd_flux.f90::compute_fluxes` supports `Rusanov`, `HLLE`, and `HLLD`; `HLLD` includes several degeneracy guards and per-interface fallbacks to simpler fluxes.
 - `Verified`: Magnetic divergence control is constrained transport: `src/mhd_flux.f90::constrained_transport` assembles corner `Ez` from `flux_By_X` and `flux_Bx_Y`, then updates `b_x` and `b_y` through `src/mhd_field_ops.f90::compute_curl_2d(-Ez, ...)`.
-- `Verified`: `src/mhd_field_ops.f90::compute_divB` is diagnostic-only. It is printed in `src/main.f90::main` but does not feed back into the evolution.
+- `Verified`: `src/mhd_field_ops.f90::compute_divB` is diagnostic-only. It is printed in `src/mhd_driver.f90::run_simulation` but does not feed back into the evolution.
 
 ## Positivity, Floors, And Guards
 - `Verified`: Active scalar floors/guards in source are `rho_floor = 1e-12`, `P_floor = 1e-12`, `e_floor_frac = 1e-10`, a reconstruction face floor of `1e-8` for density/pressure face states, a near-vacuum velocity cap `V_MAX = 50`, a timestep lower bound `1e-12`, and a CFL near-vacuum fast-speed cap of `50` when `rho < 1e-3`.
@@ -33,9 +33,9 @@ This page records solver behaviors, data semantics, and protected artifacts that
 - `Inferred`: Because primitive recovery can floor thermal pressure after `Energy` is already stored, primitives can temporarily cease to be a strict algebraic inverse of the stored conserved energy.
 
 ## Boundary And Output Semantics
-- `Verified`: Built-in problems only use periodic BCs (`problem_type` 1, 2, 3, 5) or outflow BCs (`problem_type` 4). `BC_FIXED` and `BC_INFLOW` exist in `src/mhd_bc.f90::fill_ghost_cells`, but no built-in setup uses them.
-- `Verified`: `fill_ghost_cells()` implements periodic wrap, outflow zero-gradient copy, and fixed/inflow ghost fill through an optional `f_ambient` argument.
-- `Verified`: Nonperiodic conserved updates are asymmetric by design: `src/mhd_flux.f90::update_conserved` handles xlo/ylo incoming-flux logic, while `src/main.f90::main` adds explicit xlo/ylo outflow boundary corrections after each RK stage.
+- `Verified`: Built-in problems now use periodic BCs (`problem_type` 1, 2, 3, 5), outflow BCs (`problem_type` 4), and mixed outflow/inflow/periodic BCs (`problem_type` 6 with `xlo=outflow`, `xhi=inflow`, `ylo/yhi=periodic`).
+- `Verified`: `fill_ghost_cells()` implements periodic wrap, outflow zero-gradient copy, and fixed/inflow ghost fill through an optional `f_ambient` argument. `BC_FIXED` and `BC_INFLOW` now require a prescribed primitive state rather than silently degrading to outflow.
+- `Verified`: Nonperiodic conserved updates are asymmetric by design: `src/mhd_flux.f90::update_conserved` handles xlo/ylo incoming-flux logic, while `src/mhd_driver.f90::run_simulation` adds explicit xlo/ylo outflow boundary corrections after each RK stage.
 - `Verified`: `src/mhd_write_h5.f90::write_prims_to_hdf5` writes groups `rho`, `P`, `Bx`, `By`, `Vx`, `Vy`, `time`, and `parameters`, with `time/sim_time` and parameter datasets `gamma`, `M_s`, and `beta`.
 - `Verified`: The first written snapshot is not the initial condition. Output buffering begins only when `t >= outputCount*tOut`, so the earliest snapshot is near `tOut = 0.01`.
 
@@ -53,5 +53,5 @@ This page records solver behaviors, data semantics, and protected artifacts that
 
 ## Unknowns To Avoid Guessing On
 - `Unknown`: `M_s_actual` and `beta_actual` are only explicitly assigned in `src/mhd_init.f90::setup_GRF_fields`, but are written for every run. Their intended semantics for problem types `1-4` are unresolved from source/tests alone.
-- `Unknown`: The intended runtime support level for `BC_FIXED` and `BC_INFLOW` is unresolved. Source contains plumbing, but no built-in problem or automated test exercises those paths.
+- `Unknown`: The current automated evidence only covers uniform prescribed primitive inflow with magnetic field aligned to the x direction. Oblique or spatially varying inflow states remain scientifically unverified.
 - `Unknown`: The intended regeneration path for `tests/validation/ot_reference.h5` is unresolved because `README.md` references a conversion script that is not present in the inspected tree.
