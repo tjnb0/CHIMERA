@@ -1,0 +1,258 @@
+module mhd_driver
+    use mhd_config
+    use mhd_init
+    use mhd_field_ops
+    use mhd_change_states
+    use mhd_derivatives
+    use mhd_flux
+    use mhd_bc
+
+    implicit none
+    private
+    public run_simulation
+
+contains
+
+    subroutine run_simulation(verbose, t_stop)
+        logical, intent(in), optional :: verbose
+        real(8), intent(in), optional :: t_stop
+
+        logical :: do_verbose
+        real(8) :: t_goal
+        integer :: actual_pct
+        real(kind=8), allocatable :: Mass_0(:,:), Momx_0(:,:), Momy_0(:,:), Energy_0(:,:)
+        real(kind=8), allocatable :: bx_0(:,:), by_0(:,:)
+
+        do_verbose = .true.
+        if (present(verbose)) do_verbose = verbose
+
+        t_goal = tEnd
+        if (present(t_stop)) t_goal = t_stop
+
+        allocate(Mass_0(N,N), Momx_0(N,N), Momy_0(N,N), Energy_0(N,N))
+        allocate(bx_0(N,N), by_0(N,N))
+
+        t              = 0.0d0
+        outputCount    = 1
+        timeStampCount = 1
+
+        do while (t < t_goal)
+
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
+                               gamma, vol, N, N, rho, vx, vy, P)
+            inv_rho = 1.0d0 / rho
+
+            c0_sq = gamma * (P - 0.5d0 * (Bx*Bx + By*By)) * inv_rho
+            ca_sq = (Bx*Bx + By*By) * inv_rho
+            cf    = sqrt(c0_sq + ca_sq)
+            where (rho < 1.0d-3) cf = min(cf, 50.0d0)
+            dt = courant_fac * minval(dx / (cf + sqrt(vx*vx + vy*vy)))
+
+            if (t + dt > outputCount * tOut) dt = outputCount * tOut - t
+            if (t + dt > t_goal) dt = t_goal - t
+            dt = max(dt, 1.0d-12)
+
+            Mass_0   = Mass;   Momx_0 = Momx; Momy_0 = Momy
+            Energy_0 = Energy; bx_0   = b_x;  by_0   = b_y
+
+            call compute_stage_fluxes()
+
+            call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
+            call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
+            call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
+            call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
+            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
+
+            call apply_xlo_ylo_boundary_corrections()
+
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
+                               gamma, vol, N, N, rho, vx, vy, P)
+            inv_rho = 1.0d0 / rho
+
+            call compute_stage_fluxes()
+
+            call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
+            call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
+            call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
+            call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
+            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
+
+            call apply_xlo_ylo_boundary_corrections()
+
+            Mass   = 0.75d0*Mass_0   + 0.25d0*Mass
+            Momx   = 0.75d0*Momx_0   + 0.25d0*Momx
+            Momy   = 0.75d0*Momy_0   + 0.25d0*Momy
+            Energy = 0.75d0*Energy_0 + 0.25d0*Energy
+            b_x    = 0.75d0*bx_0     + 0.25d0*b_x
+            b_y    = 0.75d0*by_0     + 0.25d0*b_y
+            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
+                               gamma, vol, N, N, rho, vx, vy, P)
+            inv_rho = 1.0d0 / rho
+
+            call compute_stage_fluxes()
+
+            call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
+            call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
+            call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
+            call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
+            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
+
+            call apply_xlo_ylo_boundary_corrections()
+
+            Mass   = (1.0d0/3.0d0)*Mass_0   + (2.0d0/3.0d0)*Mass
+            Momx   = (1.0d0/3.0d0)*Momx_0   + (2.0d0/3.0d0)*Momx
+            Momy   = (1.0d0/3.0d0)*Momy_0   + (2.0d0/3.0d0)*Momy
+            Energy = (1.0d0/3.0d0)*Energy_0 + (2.0d0/3.0d0)*Energy
+            b_x    = (1.0d0/3.0d0)*bx_0     + (2.0d0/3.0d0)*b_x
+            b_y    = (1.0d0/3.0d0)*by_0     + (2.0d0/3.0d0)*b_y
+            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+
+            t = t + dt
+
+            call compute_divB(b_x, b_y, dx, N, N, divB)
+
+            if (t >= outputCount * tOut .or. t >= t_goal) then
+                call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+                call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
+                                   gamma, vol, N, N, rho, vx, vy, P)
+
+                rho_all(outputCount, :, :) = rho
+                P_all(outputCount, :, :)   = P - 0.5d0*(Bx*Bx + By*By)
+                Bx_all(outputCount, :, :)  = Bx
+                By_all(outputCount, :, :)  = By
+                Vx_all(outputCount, :, :)  = vx
+                Vy_all(outputCount, :, :)  = vy
+                time_all(outputCount)      = t
+                outputCount = outputCount + 1
+            end if
+
+            if (do_verbose .and. problem_type /= 5) then
+                if (t >= timeStampCount * outInterval .and. t < t_goal + 1.0d-8) then
+                    actual_pct = nint(100.0d0 * min(timeStampCount * outInterval, t_goal) / t_goal)
+                    print '(I3, A, 2X, A, F7.3, 2X, A, ES12.4)', &
+                        actual_pct, '%:', 't =', t, ', avg(|divB|) =', sum(abs(divB)) / dble(N*N)
+                    timeStampCount = timeStampCount + 1
+                end if
+            end if
+
+        end do
+
+        call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+        call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
+                           gamma, vol, N, N, rho, vx, vy, P)
+
+        deallocate(Mass_0, Momx_0, Momy_0, Energy_0, bx_0, by_0)
+    end subroutine run_simulation
+
+
+    subroutine apply_xlo_ylo_boundary_corrections()
+        if (bc_xlo /= BC_PERIODIC) then
+            block
+                real(8) :: halfB2_1(N), en_1(N)
+                halfB2_1 = 0.5d0*(Bx(1,:)**2 + By(1,:)**2)
+                en_1 = (P(1,:) - halfB2_1)/(gamma - 1.0d0) &
+                     + 0.5d0*rho(1,:)*(vx(1,:)**2 + vy(1,:)**2) + halfB2_1
+                Mass(1,:)   = Mass(1,:)   + dt*dx * rho(1,:)*vx(1,:)
+                Momx(1,:)   = Momx(1,:)   + dt*dx * (rho(1,:)*vx(1,:)**2 &
+                              + P(1,:) - Bx(1,:)**2)
+                Momy(1,:)   = Momy(1,:)   + dt*dx * (rho(1,:)*vx(1,:)*vy(1,:) &
+                              - Bx(1,:)*By(1,:))
+                Energy(1,:) = Energy(1,:) + dt*dx * ((en_1 + P(1,:))*vx(1,:) &
+                              - Bx(1,:)*(Bx(1,:)*vx(1,:) + By(1,:)*vy(1,:)))
+            end block
+        end if
+
+        if (bc_ylo /= BC_PERIODIC) then
+            block
+                real(8) :: halfB2_1(N), en_1(N)
+                halfB2_1 = 0.5d0*(Bx(:,1)**2 + By(:,1)**2)
+                en_1 = (P(:,1) - halfB2_1)/(gamma - 1.0d0) &
+                     + 0.5d0*rho(:,1)*(vx(:,1)**2 + vy(:,1)**2) + halfB2_1
+                Mass(:,1)   = Mass(:,1)   + dt*dx * rho(:,1)*vy(:,1)
+                Momy(:,1)   = Momy(:,1)   + dt*dx * (rho(:,1)*vy(:,1)**2 &
+                              + P(:,1) - By(:,1)**2)
+                Momx(:,1)   = Momx(:,1)   + dt*dx * (rho(:,1)*vy(:,1)*vx(:,1) &
+                              - By(:,1)*Bx(:,1))
+                Energy(:,1) = Energy(:,1) + dt*dx * ((en_1 + P(:,1))*vy(:,1) &
+                              - By(:,1)*(By(:,1)*vy(:,1) + Bx(:,1)*vx(:,1)))
+            end block
+        end if
+    end subroutine apply_xlo_ylo_boundary_corrections
+
+
+    subroutine compute_stage_fluxes()
+        if (prescribed_bc_state_is_set) then
+            call fill_ghost_cells(rho, rho_pad, f_ambient=rho_ambient)
+            call fill_ghost_cells(vx,  vx_pad,  f_ambient=vx_ambient)
+            call fill_ghost_cells(vy,  vy_pad,  f_ambient=vy_ambient)
+            call fill_ghost_cells(P,   P_pad,   f_ambient=P_ambient)
+            call fill_ghost_cells(Bx,  Bx_pad,  f_ambient=Bx_ambient)
+            call fill_ghost_cells(By,  By_pad,  f_ambient=By_ambient)
+        else
+            call fill_ghost_cells(rho, rho_pad)
+            call fill_ghost_cells(vx,  vx_pad)
+            call fill_ghost_cells(vy,  vy_pad)
+            call fill_ghost_cells(P,   P_pad)
+            call fill_ghost_cells(Bx,  Bx_pad)
+            call fill_ghost_cells(By,  By_pad)
+        end if
+
+        call compute_gradients(rho_pad, dx, N, N, rho_dx, rho_dy)
+        call compute_gradients(vx_pad,  dx, N, N, vx_dx,  vx_dy)
+        call compute_gradients(vy_pad,  dx, N, N, vy_dx,  vy_dy)
+        call compute_gradients(P_pad,   dx, N, N, P_dx,   P_dy)
+        call compute_gradients(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
+        call compute_gradients(By_pad,  dx, N, N, By_dx,  By_dy)
+
+        if (useSlopeLimiting) then
+            call apply_slope_limiter(rho_pad, dx, N, N, rho_dx, rho_dy)
+            call apply_slope_limiter(vx_pad,  dx, N, N, vx_dx,  vx_dy)
+            call apply_slope_limiter(vy_pad,  dx, N, N, vy_dx,  vy_dy)
+            call apply_slope_limiter(P_pad,   dx, N, N, P_dx,   P_dy)
+            call apply_slope_limiter(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
+            call apply_slope_limiter(By_pad,  dx, N, N, By_dx,  By_dy)
+        end if
+
+        if (prescribed_bc_state_is_set) then
+            call reconstruction(rho, rho_dx, rho_dy, dx, N, N, rho_XL, rho_XR, rho_YL, rho_YR, .true.,  rho_ambient)
+            call reconstruction(vx,  vx_dx,  vx_dy,  dx, N, N, vx_XL,  vx_XR,  vx_YL,  vx_YR,  .false., vx_ambient)
+            call reconstruction(vy,  vy_dx,  vy_dy,  dx, N, N, vy_XL,  vy_XR,  vy_YL,  vy_YR,  .false., vy_ambient)
+            call reconstruction(P,   P_dx,   P_dy,   dx, N, N, P_XL,   P_XR,   P_YL,   P_YR,   .true.,  P_ambient)
+            call reconstruction(Bx,  Bx_dx,  Bx_dy,  dx, N, N, Bx_XL,  Bx_XR,  Bx_YL,  Bx_YR,  .false., Bx_ambient)
+            call reconstruction(By,  By_dx,  By_dy,  dx, N, N, By_XL,  By_XR,  By_YL,  By_YR,  .false., By_ambient)
+        else
+            call reconstruction(rho, rho_dx, rho_dy, dx, N, N, rho_XL, rho_XR, rho_YL, rho_YR, .true.)
+            call reconstruction(vx,  vx_dx,  vx_dy,  dx, N, N, vx_XL,  vx_XR,  vx_YL,  vx_YR,  .false.)
+            call reconstruction(vy,  vy_dx,  vy_dy,  dx, N, N, vy_XL,  vy_XR,  vy_YL,  vy_YR,  .false.)
+            call reconstruction(P,   P_dx,   P_dy,   dx, N, N, P_XL,   P_XR,   P_YL,   P_YR,   .true.)
+            call reconstruction(Bx,  Bx_dx,  Bx_dy,  dx, N, N, Bx_XL,  Bx_XR,  Bx_YL,  Bx_YR,  .false.)
+            call reconstruction(By,  By_dx,  By_dy,  dx, N, N, By_XL,  By_XR,  By_YL,  By_YR,  .false.)
+        end if
+
+        call thermal_pressure_check(N, N,   &
+            P_XL,  P_XR,  P_YL,  P_YR,      &
+            Bx_XL, Bx_XR, Bx_YL, Bx_YR,     &
+            By_XL, By_XR, By_YL, By_YR,     &
+            rho_XL, rho_XR, rho_YL, rho_YR, &
+            vx_XL,  vx_XR,  vx_YL,  vx_YR,  &
+            vy_XL,  vy_XR,  vy_YL,  vy_YR,  &
+            rho, vx, vy, P, Bx, By)
+
+        call compute_fluxes(rho_XL, rho_XR, vx_XL, vx_XR, vy_XL, vy_XR, P_XL, P_XR, &
+                            Bx_XL, Bx_XR, By_XL, By_XR, gamma, N, N, flux_Mass_X,   &
+                            flux_Momx_X, flux_Momy_X, flux_Energy_X, flux_By_X)
+
+        call compute_fluxes(rho_YL, rho_YR, vy_YL, vy_YR, vx_YL, vx_YR, P_YL, P_YR, &
+                            By_YL, By_YR, Bx_YL, Bx_YR, gamma, N, N, flux_Mass_Y,   &
+                            flux_Momy_Y, flux_Momx_Y, flux_Energy_Y, flux_Bx_Y)
+    end subroutine compute_stage_fluxes
+
+end module mhd_driver

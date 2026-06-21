@@ -92,6 +92,11 @@ module mhd_init
     real(8), allocatable :: rho_pad(:,:), vx_pad(:,:), vy_pad(:,:)
     real(8), allocatable :: P_pad(:,:),   Bx_pad(:,:), By_pad(:,:)
 
+    ! Prescribed primitive boundary state for BC_FIXED / BC_INFLOW.
+    real(8), allocatable :: rho_ambient(:,:), vx_ambient(:,:), vy_ambient(:,:)
+    real(8), allocatable :: P_ambient(:,:),   Bx_ambient(:,:), By_ambient(:,:)
+    logical :: prescribed_bc_state_is_set = .false.
+
     
 contains
 
@@ -152,6 +157,11 @@ contains
         allocate(rho_pad(N+2,N+2), vx_pad(N+2,N+2), vy_pad(N+2,N+2))
         allocate(P_pad(N+2,N+2),   Bx_pad(N+2,N+2), By_pad(N+2,N+2))
 
+        ! Allocate prescribed boundary-state arrays
+        allocate(rho_ambient(N,N), vx_ambient(N,N), vy_ambient(N,N))
+        allocate(P_ambient(N,N),   Bx_ambient(N,N), By_ambient(N,N))
+        call clear_prescribed_boundary_state()
+
         ! Allocate final output arrays
         allocate(rho_all(Nsnap_max, N, N))
         allocate(P_all(Nsnap_max, N, N))
@@ -164,6 +174,43 @@ contains
     end subroutine initialize_variables
 
 
+    subroutine initialize_grid()
+        !
+        ! Build the uniform square mesh used by the current solver.
+        !
+        dx   = boxsize / dble(N)                ! cell width
+        vol  = dx*dx                            ! cell area
+        xlin = [( (i - 0.5d0), i = 1, N)] * dx ! cell centres
+
+        X = spread(xlin, dim=2, ncopies=N)     ! x cell centre
+        Y = spread(xlin, dim=1, ncopies=N)     ! y cell centre
+    end subroutine initialize_grid
+
+
+    subroutine clear_prescribed_boundary_state()
+        prescribed_bc_state_is_set = .false.
+        if (allocated(rho_ambient)) rho_ambient = 0.0d0
+        if (allocated(vx_ambient))  vx_ambient  = 0.0d0
+        if (allocated(vy_ambient))  vy_ambient  = 0.0d0
+        if (allocated(P_ambient))   P_ambient   = 0.0d0
+        if (allocated(Bx_ambient))  Bx_ambient  = 0.0d0
+        if (allocated(By_ambient))  By_ambient  = 0.0d0
+    end subroutine clear_prescribed_boundary_state
+
+
+    subroutine set_uniform_prescribed_boundary_state(rho_in, vx_in, vy_in, P_in, Bx_in, By_in)
+        real(8), intent(in) :: rho_in, vx_in, vy_in, P_in, Bx_in, By_in
+
+        rho_ambient = rho_in
+        vx_ambient  = vx_in
+        vy_ambient  = vy_in
+        P_ambient   = P_in
+        Bx_ambient  = Bx_in
+        By_ambient  = By_in
+        prescribed_bc_state_is_set = .true.
+    end subroutine set_uniform_prescribed_boundary_state
+
+
     subroutine get_user_options()
     !
     !   Parse command-line arguments.
@@ -171,7 +218,8 @@ contains
     !   Usage: ./chimera <problem_type> <N> <seed> [output_path] [h5_filename]
     !
     !   Required:
-    !       problem_type : 1=Orszag-Tang, 2=KH, 3=Field Loop, 4=Rotor, 5=MC
+    !       problem_type : 1=Orszag-Tang, 2=KH, 3=Field Loop, 4=Rotor,
+    !                      5=MC, 6=Ram-pressure wind tunnel
     !       N            : grid size (N x N cells, must be >= 4)
     !       seed         : random seed for Monte Carlo (ignored for problems 1-4)
     !
@@ -186,7 +234,7 @@ contains
 
         if (nargs < 3) then
             print *, "ERROR: Usage: ./chimera <problem_type> <N> <seed> [output_path] [h5_filename]"
-            print *, "  problem_type : 1=Orszag-Tang 2=KH 3=Field-Loop 4=Rotor 5=MC"
+            print *, "  problem_type : 1=Orszag-Tang 2=KH 3=Field-Loop 4=Rotor 5=MC 6=Wind-Tunnel"
             print *, "  N            : grid size (integer >= 4)"
             print *, "  seed         : random seed (integer)"
             print *, "  output_path  : optional (default: './outputs/')"
@@ -197,8 +245,8 @@ contains
         ! Arg 1: problem_type
         call get_command_argument(1, arg_str)
         read(arg_str, *, iostat=istat) problem_type
-        if (istat /= 0 .or. problem_type < 1 .or. problem_type > 5) then
-            print *, "ERROR: problem_type must be 1-5, got: '", trim(arg_str), "'"
+        if (istat /= 0 .or. problem_type < 1 .or. problem_type > 6) then
+            print *, "ERROR: problem_type must be 1-6, got: '", trim(arg_str), "'"
             stop
         end if
 
@@ -260,6 +308,8 @@ contains
     !
     !   Setup the initial conditions for the desired problem
     !
+        call clear_prescribed_boundary_state()
+
         select case (problem_type)
             case (1)
                 gamma = 5.0d0/3.0d0 ! Specific heats ratio
@@ -279,6 +329,10 @@ contains
                      
             case(5)
                 call setup_Monte_Carlo()
+
+            case(6)
+                gamma = 5.0d0/3.0d0
+                call setup_ram_pressure_wind_tunnel()
             
             case default
                 print *, 'ERROR: Unrecognized problem_type in initialize_problem'
@@ -448,6 +502,59 @@ contains
         if (allocated(Az))   Az   = 0.d0
         b_x = Bx;  b_y = 0.0d0          ! face-centred B must match cell-centred initial state
     end subroutine setup_rotor
+
+
+    !----------------------------------------
+    !--- Ram-Pressure Wind-Tunnel Prototype --
+    !----------------------------------------
+    subroutine setup_ram_pressure_wind_tunnel()
+        integer :: ix, iy
+        real(8), parameter :: rho_w = 1.0d0
+        real(8), parameter :: p_th_w = 1.0d0
+        real(8), parameter :: vx_w = -1.5d0
+        real(8), parameter :: vy_w = 0.0d0
+        real(8), parameter :: Bx_w = 1.0d0
+        real(8), parameter :: By_w = 0.0d0
+        real(8), parameter :: rho_contrast = 8.0d0
+        real(8), parameter :: cloud_radius = 0.10d0 * boxsize
+        real(8), parameter :: cloud_width = 0.02d0 * boxsize
+        real(8), parameter :: cloud_x0 = 0.65d0 * boxsize
+        real(8), parameter :: cloud_y0 = 0.50d0 * boxsize
+        real(8) :: P_tot_w, r, blend
+        real(8) :: rho_cloud, cs_w
+
+        BC_xlo = BC_OUTFLOW;  BC_xhi = BC_INFLOW
+        BC_ylo = BC_PERIODIC; BC_yhi = BC_PERIODIC
+
+        P_tot_w = p_th_w + 0.5d0 * (Bx_w*Bx_w + By_w*By_w)
+        rho_cloud = rho_contrast * rho_w
+
+        do iy = 1, N
+            do ix = 1, N
+                r = sqrt((X(ix, iy) - cloud_x0)**2 + (Y(ix, iy) - cloud_y0)**2)
+                blend = 0.5d0 * (1.0d0 - tanh((r - cloud_radius) / cloud_width))
+
+                rho(ix, iy) = rho_w + blend * (rho_cloud - rho_w)
+                vx(ix, iy)  = vx_w * (1.0d0 - blend)
+                vy(ix, iy)  = vy_w
+                Bx(ix, iy)  = Bx_w
+                By(ix, iy)  = By_w
+                P(ix, iy)   = P_tot_w
+            end do
+        end do
+
+        b_x = Bx_w
+        b_y = By_w
+        if (allocated(Bmag)) Bmag = sqrt(Bx**2 + By**2)
+        if (allocated(Az))   Az   = 0.0d0
+
+        call set_uniform_prescribed_boundary_state(rho_w, vx_w, vy_w, P_tot_w, Bx_w, By_w)
+
+        gamma_actual = gamma
+        cs_w = sqrt(gamma * p_th_w / rho_w)
+        M_s_actual = abs(vx_w) / (cs_w + 1.0d-16)
+        beta_actual = 2.0d0 * p_th_w / (Bx_w*Bx_w + By_w*By_w + 1.0d-16)
+    end subroutine setup_ram_pressure_wind_tunnel
 
 
     !-------------------

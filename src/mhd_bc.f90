@@ -33,7 +33,7 @@ module mhd_bc
 
 contains
 
-    subroutine fill_ghost_cells(f, f_pad, f_ambient)
+    subroutine fill_ghost_cells(f, f_pad, f_ambient, ierr)
     !
     !   Fill an (N+2)x(N+2) padded array from the NxN physical field f,
     !   applying the BC type for each side from mhd_config.
@@ -49,6 +49,21 @@ contains
         real(8), intent(in)  :: f(N, N)
         real(8), intent(out) :: f_pad(N+2, N+2)
         real(8), intent(in), optional :: f_ambient(N, N)
+        integer, intent(out), optional :: ierr
+        logical :: needs_ambient
+
+        if (present(ierr)) ierr = 0
+        needs_ambient = (bc_xlo == BC_FIXED .or. bc_xlo == BC_INFLOW .or. &
+                         bc_xhi == BC_FIXED .or. bc_xhi == BC_INFLOW .or. &
+                         bc_ylo == BC_FIXED .or. bc_ylo == BC_INFLOW .or. &
+                         bc_yhi == BC_FIXED .or. bc_yhi == BC_INFLOW)
+        if (needs_ambient .and. .not. present(f_ambient)) then
+            if (present(ierr)) then
+                ierr = 1
+                return
+            end if
+            error stop "fill_ghost_cells: f_ambient is required for BC_FIXED / BC_INFLOW"
+        end if
 
         ! - Copy physical domain into interior of padded array -------
         f_pad(2:N+1, 2:N+1) = f(1:N, 1:N)
@@ -60,11 +75,7 @@ contains
             case (BC_PERIODIC)
                 f_pad(1, 2:N+1) = f(N, 1:N)          ! wrap from right
             case (BC_FIXED, BC_INFLOW)
-                if (present(f_ambient)) then
-                    f_pad(1, 2:N+1) = f_ambient(1, 1:N)
-                else
-                    f_pad(1, 2:N+1) = f(1, 1:N)       ! fall back to zero-gradient
-                end if
+                f_pad(1, 2:N+1) = f_ambient(1, 1:N)
             case default  ! BC_OUTFLOW
                 f_pad(1, 2:N+1) = f(1, 1:N)           ! zero-gradient
         end select
@@ -74,11 +85,7 @@ contains
             case (BC_PERIODIC)
                 f_pad(N+2, 2:N+1) = f(1, 1:N)         ! wrap from left
             case (BC_FIXED, BC_INFLOW)
-                if (present(f_ambient)) then
-                    f_pad(N+2, 2:N+1) = f_ambient(N, 1:N)
-                else
-                    f_pad(N+2, 2:N+1) = f(N, 1:N)
-                end if
+                f_pad(N+2, 2:N+1) = f_ambient(N, 1:N)
             case default  ! BC_OUTFLOW
                 f_pad(N+2, 2:N+1) = f(N, 1:N)
         end select
@@ -90,11 +97,7 @@ contains
             case (BC_PERIODIC)
                 f_pad(2:N+1, 1) = f(1:N, N)           ! wrap from top
             case (BC_FIXED, BC_INFLOW)
-                if (present(f_ambient)) then
-                    f_pad(2:N+1, 1) = f_ambient(1:N, 1)
-                else
-                    f_pad(2:N+1, 1) = f(1:N, 1)
-                end if
+                f_pad(2:N+1, 1) = f_ambient(1:N, 1)
             case default  ! BC_OUTFLOW
                 f_pad(2:N+1, 1) = f(1:N, 1)
         end select
@@ -104,11 +107,7 @@ contains
             case (BC_PERIODIC)
                 f_pad(2:N+1, N+2) = f(1:N, 1)         ! wrap from bottom
             case (BC_FIXED, BC_INFLOW)
-                if (present(f_ambient)) then
-                    f_pad(2:N+1, N+2) = f_ambient(1:N, N)
-                else
-                    f_pad(2:N+1, N+2) = f(1:N, N)
-                end if
+                f_pad(2:N+1, N+2) = f_ambient(1:N, N)
             case default  ! BC_OUTFLOW
                 f_pad(2:N+1, N+2) = f(1:N, N)
         end select
@@ -116,55 +115,61 @@ contains
         ! - Corners (needed by constrained transport Ez evaluation) -----
         ! Fill last -- each corner uses the per-side flags for its two meeting edges.
         ! Fully periodic: diagonal wrap. Mixed or all non-periodic: nearest corner cell.
-        call fill_corners(f_pad, f)
+        call fill_corners(f_pad, f, f_ambient)
 
     end subroutine fill_ghost_cells
 
 
-    subroutine fill_corners(f_pad, f)
+    subroutine fill_corners(f_pad, f, f_ambient)
     !
     !   Fill the four corner ghost cells of f_pad.
     !   Each corner is determined by the BC flags of its two meeting sides.
-    !
+        !
         real(8), intent(inout) :: f_pad(N+2, N+2)
         real(8), intent(in)    :: f(N, N)
+        real(8), intent(in), optional :: f_ambient(N, N)
 
         ! Lower-left  (xlo, ylo)
-        f_pad(1,    1)   = corner_val(f, 1, 1, bc_xlo, bc_ylo)
+        f_pad(1,    1)   = corner_val(f, 1, 1, bc_xlo, bc_ylo, f_ambient)
         ! Lower-right (xhi, ylo)
-        f_pad(N+2,  1)   = corner_val(f, N, 1, bc_xhi, bc_ylo)
+        f_pad(N+2,  1)   = corner_val(f, N, 1, bc_xhi, bc_ylo, f_ambient)
         ! Upper-left  (xlo, yhi)
-        f_pad(1,    N+2) = corner_val(f, 1, N, bc_xlo, bc_yhi)
+        f_pad(1,    N+2) = corner_val(f, 1, N, bc_xlo, bc_yhi, f_ambient)
         ! Upper-right (xhi, yhi)
-        f_pad(N+2,  N+2) = corner_val(f, N, N, bc_xhi, bc_yhi)
+        f_pad(N+2,  N+2) = corner_val(f, N, N, bc_xhi, bc_yhi, f_ambient)
 
     end subroutine fill_corners
 
 
-    pure function corner_val(f, ix, iy, bc_this_x, bc_this_y) result(val)
+    pure function corner_val(f, ix, iy, bc_this_x, bc_this_y, f_ambient) result(val)
     !
     !   Return the appropriate ghost value for a corner cell.
     !       (ix, iy)     -- nearest interior corner indices (1 or N in each dim)
     !       bc_this_x/y  -- BC flags for the two sides meeting at this corner
-    !
+        !
         real(8), intent(in) :: f(N, N)
         integer, intent(in) :: ix, iy, bc_this_x, bc_this_y
+        real(8), intent(in), optional :: f_ambient(N, N)
         real(8) :: val
 
-        integer :: ix_wrap, iy_wrap
+        integer :: ix_wrap, iy_wrap, i_src, j_src
+        logical :: use_ambient
 
         ! Opposite corner index (1 -> N, N -> 1)
         ix_wrap = N + 1 - ix
         iy_wrap = N + 1 - iy
 
-        if (bc_this_x == BC_PERIODIC .and. bc_this_y == BC_PERIODIC) then
-            val = f(ix_wrap, iy_wrap)   ! full diagonal wrap
-        else if (bc_this_x == BC_PERIODIC) then
-            val = f(ix_wrap, iy)        ! x wraps, y doesn't
-        else if (bc_this_y == BC_PERIODIC) then
-            val = f(ix, iy_wrap)        ! y wraps, x doesn't
+        i_src = ix
+        j_src = iy
+        if (bc_this_x == BC_PERIODIC) i_src = ix_wrap
+        if (bc_this_y == BC_PERIODIC) j_src = iy_wrap
+
+        use_ambient = (bc_this_x == BC_FIXED .or. bc_this_x == BC_INFLOW .or. &
+                       bc_this_y == BC_FIXED .or. bc_this_y == BC_INFLOW)
+        if (use_ambient .and. present(f_ambient)) then
+            val = f_ambient(i_src, j_src)
         else
-            val = f(ix, iy)             ! nearest interior corner
+            val = f(i_src, j_src)
         end if
 
     end function corner_val

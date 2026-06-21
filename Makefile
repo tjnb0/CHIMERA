@@ -33,6 +33,7 @@ OBJS = \
 	$(OBJDIR)/mhd_bc.o            \
 	$(OBJDIR)/mhd_flux.o          \
 	$(OBJDIR)/mhd_init.o          \
+	$(OBJDIR)/mhd_driver.o        \
 	$(OBJDIR)/main.o
 
 # Test executables (no HDF5 required)
@@ -84,10 +85,15 @@ $(OBJDIR)/mhd_flux.o: $(SRCDIR)/mhd_flux.f90 $(OBJDIR)/mhd_field_ops.o $(OBJDIR)
 $(OBJDIR)/mhd_init.o: $(SRCDIR)/mhd_init.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_field_ops.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
-$(OBJDIR)/main.o: $(SRCDIR)/main.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
+$(OBJDIR)/mhd_driver.o: $(SRCDIR)/mhd_driver.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
                   $(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
                   $(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o \
-                  $(OBJDIR)/mhd_write_h5.o $(OBJDIR)/mhd_bc.o | $(OBJDIR)/ $(MODDIR)/
+                  $(OBJDIR)/mhd_bc.o | $(OBJDIR)/ $(MODDIR)/
+	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
+
+$(OBJDIR)/main.o: $(SRCDIR)/main.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
+                  $(OBJDIR)/mhd_change_states.o $(OBJDIR)/mhd_driver.o \
+                  $(OBJDIR)/mhd_write_h5.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
 # -- Test rules --------------------------------------------------------------
@@ -107,9 +113,13 @@ $(TESTDIR)/test_field_ops: $(TESTDIR)/test_field_ops.f90 \
 		$(OBJDIR)/mhd_derivatives.o
 
 $(TESTDIR)/test_bcs: $(TESTDIR)/test_bcs.f90 \
-		$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o | $(TESTDIR)/
+			$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
+			$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
+			$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $< \
-		$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o
+			$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
+			$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
+			$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_driver.o
 
 $(TESTDIR)/:
 	@mkdir -p $@

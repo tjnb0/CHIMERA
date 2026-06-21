@@ -8,7 +8,7 @@ module mhd_config
     implicit none
 
     ! Main Parameters
-    integer :: problem_type            ! 1 = OT Vortex; 2 = KH Instab; 3 = Advection; 4 = Rotor; 5 = MC
+    integer :: problem_type            ! 1 = OT Vortex; 2 = KH Instab; 3 = Advection; 4 = Rotor; 5 = MC; 6 = Wind Tunnel
     integer :: seed                    ! Random seed for Monte Carlo
     integer :: N                       ! Number of points on square grid
     character(len=255) :: out_path     ! Output directory

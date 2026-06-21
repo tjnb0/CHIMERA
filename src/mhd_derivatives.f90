@@ -128,7 +128,7 @@ contains
 
 
     subroutine reconstruction(f, f_dx, f_dy, dx, nx, ny, f_XL, f_XR, f_YL, f_YR, &
-                                   rho_or_p)
+                                   rho_or_p, f_ambient)
     !
     !   MUSCL/MOOD spatial extrapolation to cell faces.
     !   cshift calls replaced with explicit BC-aware boundary handling
@@ -152,6 +152,7 @@ contains
         real(8), intent(out) :: f_XL(nx, ny), f_XR(nx, ny)
         real(8), intent(out) :: f_YL(nx, ny), f_YR(nx, ny)
         logical, intent(in)  :: rho_or_p
+        real(8), intent(in), optional :: f_ambient(nx, ny)
 
         real(8) :: temp_x(nx, ny), temp_y(nx, ny)
         real(8) :: localmin, localmax, eps
@@ -168,6 +169,12 @@ contains
         select case (bc_xhi)
             case (BC_PERIODIC)
                 f_XR(nx, :) = temp_x(1, :)   ! wrap
+            case (BC_FIXED, BC_INFLOW)
+                if (present(f_ambient)) then
+                    f_XR(nx, :) = f_ambient(nx, :)
+                else
+                    error stop "reconstruction: f_ambient is required for BC_FIXED / BC_INFLOW at xhi"
+                end if
             case default                       ! outflow/fixed/inflow: zero-gradient
                 f_XR(nx, :) = f(nx, :)
         end select
@@ -177,6 +184,12 @@ contains
         select case (bc_yhi)
             case (BC_PERIODIC)
                 f_YR(:, ny) = temp_y(:, 1)   ! wrap
+            case (BC_FIXED, BC_INFLOW)
+                if (present(f_ambient)) then
+                    f_YR(:, ny) = f_ambient(:, ny)
+                else
+                    error stop "reconstruction: f_ambient is required for BC_FIXED / BC_INFLOW at yhi"
+                end if
             case default
                 f_YR(:, ny) = f(:, ny)
         end select
@@ -224,6 +237,19 @@ contains
         if (rho_or_p) then
             f_XL = max(f_XL, eps);  f_XR = max(f_XR, eps)
             f_YL = max(f_YL, eps);  f_YR = max(f_YR, eps)
+        end if
+
+        ! Re-apply prescribed exterior states after MOOD/flooring so the
+        ! boundary Riemann problem still sees the requested inflow/fixed state.
+        if (present(f_ambient)) then
+            select case (bc_xhi)
+                case (BC_FIXED, BC_INFLOW)
+                    f_XR(nx, :) = f_ambient(nx, :)
+            end select
+            select case (bc_yhi)
+                case (BC_FIXED, BC_INFLOW)
+                    f_YR(:, ny) = f_ambient(:, ny)
+            end select
         end if
 
     end subroutine reconstruction
