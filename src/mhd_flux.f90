@@ -12,7 +12,7 @@ module mhd_flux
 
     implicit none
     private
-    public update_conserved, constrained_transport, compute_fluxes
+    public update_conserved, constrained_transport, compute_fluxes, compute_fluxes_with_solver
     
 contains
 
@@ -139,6 +139,26 @@ contains
     subroutine compute_fluxes(rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R,   &
                               Bx_L, Bx_R, By_L, By_R, gamma, nx, ny,            &
                               flux_Mass, flux_Momx, flux_Momy, flux_Energy, flux_By)
+        integer, intent(in)    :: nx, ny
+        real(8), intent(inout) :: rho_L(nx, ny), rho_R(nx, ny)
+        real(8), intent(in)    :: vx_L(nx, ny), vx_R(nx, ny)
+        real(8), intent(in)    :: vy_L(nx, ny), vy_R(nx, ny)
+        real(8), intent(inout) :: P_L(nx, ny), P_R(nx, ny)
+        real(8), intent(in)    :: Bx_L(nx, ny), Bx_R(nx, ny)
+        real(8), intent(in)    :: By_L(nx, ny), By_R(nx, ny)
+        real(8), intent(in)    :: gamma
+        real(8), intent(out)   :: flux_Mass(nx, ny), flux_Momx(nx, ny), flux_Momy(nx, ny)
+        real(8), intent(out)   :: flux_Energy(nx, ny), flux_By(nx, ny)
+
+        call compute_fluxes_with_solver(riemann_solver, rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R, &
+                                        Bx_L, Bx_R, By_L, By_R, gamma, nx, ny, flux_Mass, flux_Momx, &
+                                        flux_Momy, flux_Energy, flux_By)
+    end subroutine compute_fluxes
+
+
+    subroutine compute_fluxes_with_solver(solver_id, rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R, &
+                                          Bx_L, Bx_R, By_L, By_R, gamma, nx, ny, flux_Mass,           &
+                                          flux_Momx, flux_Momy, flux_Energy, flux_By)
     !   Routes to rusanov_flux or hlld_flux based on riemann_solver selected
     !   in mhd_config.f90.  .
     !
@@ -159,7 +179,7 @@ contains
     !       - flux_Energy : Flux of energy                        [nx, ny]
     !       - flux_By     : Flux of transverse magnetic field, By [nx, ny]
     !
-        integer, intent(in)    :: nx, ny
+        integer, intent(in)    :: solver_id, nx, ny
         real(8), intent(inout) :: rho_L(nx, ny), rho_R(nx, ny)
         real(8), intent(in)    :: vx_L(nx, ny), vx_R(nx, ny)
         real(8), intent(in)    :: vy_L(nx, ny), vy_R(nx, ny)
@@ -170,7 +190,7 @@ contains
         real(8), intent(out)   :: flux_Mass(nx, ny), flux_Momx(nx, ny), flux_Momy(nx, ny)
         real(8), intent(out)   :: flux_Energy(nx, ny), flux_By(nx, ny)
 
-        select case (riemann_solver)
+        select case (solver_id)
         case (RIEMANN_RUSANOV)
             ! Rusanov
             call rusanov_flux(rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R, &
@@ -186,9 +206,11 @@ contains
             call hlld_flux(rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R,    &
                            Bx_L, Bx_R, By_L, By_R, gamma, nx, ny,              &
                            flux_Mass, flux_Momx, flux_Momy, flux_Energy, flux_By)
+        case default
+            error stop "compute_fluxes_with_solver: unsupported solver id"
         end select
 
-    end subroutine compute_fluxes
+    end subroutine compute_fluxes_with_solver
 
 
     ! =========================================================================

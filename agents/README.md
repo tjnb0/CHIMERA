@@ -20,6 +20,8 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
   Read [codebase_overview.md](codebase_overview.md), [scientific_contract.md](scientific_contract.md), and the relevant test files named in [build_and_test.md](build_and_test.md).
 - Numerical or scientific-behavior tasks:
   Read [scientific_contract.md](scientific_contract.md), [baseline.md](baseline.md), and [open_questions.md](open_questions.md) before proposing changes.
+- Passive-tracer or material-tracking tasks:
+  Read [passive_cme_tracer.md](passive_cme_tracer.md), [wind_tunnel_problem.md](wind_tunnel_problem.md), and [scientific_contract.md](scientific_contract.md) before changing source or analysis.
 - Performance or experiment tasks:
   Read [codebase_overview.md](codebase_overview.md), [baseline.md](baseline.md), and [development_workflow.md](development_workflow.md).
 
@@ -29,6 +31,7 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - [baseline.md](baseline.md): what is documented by the repo versus what was actually checked on this machine.
 - [scientific_contract.md](scientific_contract.md): behaviors and artifacts that future work must preserve unless explicitly authorized.
 - [wind_tunnel_problem.md](wind_tunnel_problem.md): nominal ram-pressure wind-tunnel setup, commands, diagnostics, and current limits.
+- [passive_cme_tracer.md](passive_cme_tracer.md): passive cloud/CME tracer design, boundary semantics, HDF5 schema, and future-extension guidance.
 - [development_workflow.md](development_workflow.md): branch policy and task-branch verification workflow.
 - [lessons_learned.md](lessons_learned.md): small set of reusable findings discovered while working in this repo.
 - [open_questions.md](open_questions.md): unresolved matters that should not be guessed at.

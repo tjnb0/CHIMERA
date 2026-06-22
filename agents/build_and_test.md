@@ -3,9 +3,9 @@
 See [baseline.md](baseline.md) for machine-specific audit history. This page maps the current build and test surface from `Makefile`, `scripts/run_tests.py`, and the test sources.
 
 ## Canonical Build Entry Points
-- `Verified`: `make` defaults to `all` and links the `chimera` executable from nine object files listed in dependency order in `Makefile`.
-- `Verified`: `make tests` builds only the three Fortran unit-test executables `tests/fortran/test_change_states`, `test_field_ops`, and `test_bcs`.
-- `Verified`: `make clean` removes `chimera`, the three Fortran test executables, `obj/*.o`, and `mod/*.mod`, while intentionally leaving `outputs/` intact.
+- `Verified`: `make` defaults to `all` and links the `chimera` executable from eleven object files listed in dependency order in `Makefile`.
+- `Verified`: `make tests` builds the four Fortran unit-test executables `tests/fortran/test_change_states`, `test_field_ops`, `test_bcs`, and `test_tracer`.
+- `Verified`: `make clean` removes `chimera`, the four Fortran test executables, `obj/*.o`, and `mod/*.mod`, while intentionally leaving `outputs/` intact.
 - `Verified`: `make tests` omits `src/mhd_write_h5.f90` and the HDF5 link step, so it is the cheapest real build path once execution is allowed.
 
 ## Makefile Assumptions
@@ -48,6 +48,7 @@ Verified Fortran unit-test commands:
 tests/fortran/test_change_states
 tests/fortran/test_field_ops
 tests/fortran/test_bcs
+tests/fortran/test_tracer
 ```
 
 Verified first smoke-run command:
@@ -121,7 +122,7 @@ Required environment variables for this machine:
 
 ## What The Unified Runner Actually Does
 - `Verified`: Default mode runs structural, physics, and stress suites, but not validation.
-- `Verified`: Structural mode builds `make all tests`, runs the three Fortran executables, then runs pytest on `tests/structural/`.
+- `Verified`: Structural mode builds `make all tests`, runs the four Fortran executables, then runs pytest on `tests/structural/`.
 - `Verified`: Physics, stress, and validation modes rely on pytest and the shared `tests/conftest.py` fixture, which builds `make all` once per session.
 - `Verified`: Validation mode passes `slow=True`, so it includes the `@pytest.mark.slow` OT validation tests; non-validation pytest runs add `-m "not slow"`.
 - `Verified`: `scripts/run_tests.py` only preflights `pytest`; the suites themselves also require `numpy` and `h5py` because the tests import them directly.
@@ -130,16 +131,18 @@ Required environment variables for this machine:
 - `Verified`: `tests/fortran/test_change_states.f90` covers `src/mhd_change_states.f90::get_conserved` and `get_primitive`, including round-trip consistency plus density/pressure floor behavior. It does not directly call `apply_conserved_floors`.
 - `Verified`: `tests/fortran/test_field_ops.f90` covers `src/mhd_field_ops.f90::compute_curl_2d`, `compute_divB`, and `src/mhd_derivatives.f90::compute_gradients` under periodic BCs.
 - `Verified`: `tests/fortran/test_bcs.f90` covers `src/mhd_bc.f90::fill_ghost_cells` for periodic, outflow, mixed periodic/outflow, and corner behavior.
-- `Verified`: `tests/structural/test_structural.py` covers the HDF5 writer surface: field groups, snapshot counts and shapes, time ordering, parameter datasets, and the thermal-pressure meaning of `/P`.
+- `Verified`: `tests/fortran/test_tracer.f90` covers tracer flux consistency for `Rusanov`, `HLLE`, and `HLLD`, constant `C_cme` preservation under nonuniform `rho`, periodic tracer conservation/boundedness, prescribed inflow tracer states, outflow tracer loss, and SSP-RK3 tracer stage coefficients.
+- `Verified`: `tests/structural/test_structural.py` covers the HDF5 writer surface: field groups, snapshot counts and shapes, time ordering, parameter datasets, the thermal-pressure meaning of `/P`, and the tracer HDF5 schema for `problem_type=6`.
 - `Verified`: `tests/physics/test_physics.py` covers periodic OT and field-loop mass conservation, OT and field-loop positivity, KH completion, and field-loop error reduction under refinement.
 - `Verified`: `tests/physics/test_rk3.py` covers SSP-RK3-specific behavior: bounded extrema/floor activation, OT energy-loss and early-time monotonicity bounds, and stage-coefficient mass conservation across OT, KH, and field-loop problems.
+- `Verified`: `tests/physics/test_wind_tunnel.py` covers tracer-enabled wind-tunnel material tracking, tracer-free ambient inflow, bounded `cme_fraction`, tracer centroid motion, and tracer-weighted velocity.
 - `Verified`: `tests/stress/test_stress.py` is the only automated coverage of `problem_type=5`, the GRF generator, sampled or overridden `target_M_s`/`target_beta`, and the stored `parameters/{gamma,M_s,beta}` diagnostics.
 - `Verified`: `tests/validation/test_validation.py` covers OT published bounds at `N=128`, OT self-convergence across `N=64/128/256`, conditional convergence toward `tests/validation/ot_reference.h5`, and the SHA-256 checksum guard on that reference artifact.
 
 ## Weakly Tested Or Untested Areas
 - `Verified`: `problem_type=4` / `src/mhd_init.f90::setup_rotor` appears unexercised by the current automated suites.
-- `Verified`: `BC_FIXED`, `BC_INFLOW`, and the optional `f_ambient` path in `src/mhd_bc.f90::fill_ghost_cells` appear untested; built-in problem setups only use periodic or outflow BCs.
-- `Verified`: Alternate compile-time branches are outside the current evidence base: `RIEMANN_HLLE`, `RIEMANN_HLLD`, `LIMITER_VAN_LEER`, `useSlopeLimiting=.false.`, and `fallback_2_MOOD=.false.` are not part of the normal automated suite because `src/mhd_config.f90` hard-codes the default build to `Rusanov + MC + slope limiting + MOOD`.
+- `Verified`: Nonuniform prescribed primitive or tracer inflow profiles remain unverified; the current automated evidence covers only uniform prescribed states.
+- `Verified`: Alternate compile-time branches are only partly covered. `tests/fortran/test_tracer.f90` exercises the mass-flux consistency property through `Rusanov`, `HLLE`, and `HLLD`, but the automated end-to-end suite still builds only the default `Rusanov + MC + slope limiting + MOOD` configuration; `LIMITER_VAN_LEER`, `useSlopeLimiting=.false.`, and `fallback_2_MOOD=.false.` remain outside the normal regression surface.
 - `Verified`: Several core procedures are only integration-covered, not directly unit-tested: `apply_conserved_floors`, `average_face_to_cell_B`, `apply_slope_limiter`, `reconstruction`, `thermal_pressure_check`, `update_conserved`, `constrained_transport`, and HLLD’s fallback-to-HLL guard.
 - `Verified`: `scripts/run_mhd.py` and `scripts/run_mhd_MC.py` are not referenced by automated tests.
 
@@ -150,7 +153,7 @@ Required environment variables for this machine:
 
 ## Side Effects And Cost
 - `Verified`: `make` creates `obj/`, `mod/`, and `chimera`.
-- `Verified`: `make tests` creates `obj/`, `mod/`, and the three Fortran unit-test executables.
+- `Verified`: `make tests` creates `obj/`, `mod/`, and the four Fortran unit-test executables.
 - `Verified`: `python3 scripts/run_tests.py --structural` is the lightest documented end-to-end suite because it uses low-resolution runs plus the Fortran executables.
 - `Verified`: `python3 scripts/run_tests.py --physics` and `--stress` launch multiple solver runs through pytest temporary directories.
 - `Verified`: `python3 scripts/run_tests.py --validation` is the heaviest single suite because it runs OT at `N=64/128/256` and uses long timeouts.
@@ -161,7 +164,7 @@ Required environment variables for this machine:
 - `Verified`: On 2026-06-20, the native toolchain was repaired on this machine by upgrading Homebrew `gcc` to `14.2.0_1`, installing Homebrew `hdf5 1.14.5`, and verifying both a plain hello-world Fortran executable and a minimal `use hdf5` executable that created a readable HDF5 file.
 - `Verified`: A repo-local virtual environment at `.venv` was created successfully, and `pytest`, `numpy`, `h5py`, and `matplotlib` all imported from `.venv/bin/python`.
 - `Verified`: `make tests` and `make all` both succeeded on this machine with the command-line override `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''`.
-- `Verified`: The three direct Fortran unit-test executables all passed.
+- `Verified`: The four direct Fortran unit-test executables all passed.
 - `Verified`: A bounded first smoke run of `./chimera 1 32 0 ...` completed successfully with `OMP_NUM_THREADS=1`, wrote `100` snapshots to HDF5, and kept the reported average `|divB|` at about `1e-14`.
-- `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all three Fortran executables and `9` structural pytest cases.
+- `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all four Fortran executables and `11` structural pytest cases.
 - `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e OMP_NUM_THREADS=1 .venv/bin/python -m pytest -vv -s --basetemp=outputs/ot_validation_demo/pytest_convergence tests/validation/test_validation.py::TestOTConvergence::test_convergence` passed in `90.81` pytest seconds / `91.08` wall-clock seconds, with self-convergence rates `1.296646` for `rho` and `1.157795` for `P`, and monotonically decreasing Athena++ L2 errors from `N=64 -> 128 -> 256` for both fields.

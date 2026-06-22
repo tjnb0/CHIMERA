@@ -7,12 +7,55 @@ of whether the physics is correct. They run at low resolution (N=32)
 and complete in seconds.
 """
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import h5py
 
 FIELDS  = ["rho", "P", "Bx", "By", "Vx", "Vy"]
 N_TEST  = 32
 PARAMS  = ["parameters/gamma", "parameters/M_s", "parameters/beta"]
+TRACER_META = [
+    "tracer_name",
+    "description",
+    "intended_range",
+    "evolved_conserved_quantity",
+    "enabled",
+    "ambient_inflow_fraction",
+    "preclip_min",
+    "preclip_max",
+    "postclip_min",
+    "postclip_max",
+    "mass_correction",
+    "initial_tracer_mass",
+]
+TRACER_BUDGET = [
+    "net_domain_mass_change",
+    "xlo_domain_mass_change",
+    "xhi_domain_mass_change",
+    "ylo_domain_mass_change",
+    "yhi_domain_mass_change",
+]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import analyze_wind_tunnel
+
+
+def _snapshot_keys(group):
+    return sorted(group.keys(), key=lambda k: int(k.replace("SNAPSHOT", "")))
+
+
+def _read_text_scalar(dataset):
+    value = dataset[()]
+    if isinstance(value, bytes):
+        return value.decode("utf-8").strip()
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "S":
+            return b"".join(value.reshape(-1).tolist()).decode("utf-8").strip()
+        if value.dtype.kind == "U":
+            return "".join(value.reshape(-1).tolist()).strip()
+    return str(value).strip()
 
 
 class TestHDF5Structure:
@@ -41,8 +84,7 @@ class TestHDF5Structure:
         h5 = run_sim(problem_type=1, N=N_TEST)
         with h5py.File(h5, "r") as f:
             grp  = f["rho"]
-            key  = sorted(grp.keys(),
-                          key=lambda k: int(k.replace("SNAPSHOT", "")))[0]
+            key  = _snapshot_keys(grp)[0]
             shape = np.array(grp[key]).shape
         assert shape == (N_TEST, N_TEST), \
             f"Expected ({N_TEST},{N_TEST}), got {shape}"
@@ -117,3 +159,96 @@ class TestHDF5Structure:
             f"Expected near {p_thermal_init:.4f} for thermal pressure; "
             f"mean total pressure would be ~0.173 — P may include B²/2."
         )
+
+    def test_cme_fraction_schema_for_problem_6(self, run_sim):
+        h5 = run_sim(problem_type=6, N=N_TEST, h5_name="wind_tunnel_tracer_schema.h5", timeout=120)
+        with h5py.File(h5, "r") as f:
+            assert "cme_fraction" in f, "Tracer-enabled wind-tunnel output is missing cme_fraction"
+            assert "cme_fraction_metadata" in f, "Tracer-enabled wind-tunnel output is missing tracer metadata"
+            assert "cme_fraction_budget" in f, "Tracer-enabled wind-tunnel output is missing tracer budget history"
+
+            rho_keys = _snapshot_keys(f["rho"])
+            cme_keys = _snapshot_keys(f["cme_fraction"])
+            assert cme_keys == rho_keys, "cme_fraction snapshot keys do not match rho"
+
+            first = np.array(f["cme_fraction"][cme_keys[0]])
+            last = np.array(f["cme_fraction"][cme_keys[-1]])
+            assert first.shape == (N_TEST, N_TEST)
+            assert last.shape == (N_TEST, N_TEST)
+            assert np.isfinite(first).all() and np.isfinite(last).all(), "cme_fraction contains non-finite values"
+            assert first.min() >= -1.0e-8 and last.min() >= -1.0e-8, "cme_fraction undershot below the documented tolerance"
+            assert first.max() <= 1.0 + 1.0e-8 and last.max() <= 1.0 + 1.0e-8, "cme_fraction overshot above the documented tolerance"
+            assert first.max() > 0.90, f"First tracer snapshot should still contain cloud material: max={first.max():.3e}"
+            assert first.min() < 1.0e-6, f"First tracer snapshot should still contain tracer-free ambient material: min={first.min():.3e}"
+
+            meta = f["cme_fraction_metadata"]
+            for key in TRACER_META:
+                assert key in meta, f"Missing tracer metadata field: {key}"
+
+            assert int(np.asarray(meta["enabled"]).reshape(-1)[0]) == 1
+            assert np.isfinite(float(np.asarray(meta["ambient_inflow_fraction"]).reshape(-1)[0]))
+            assert np.isfinite(float(np.asarray(meta["preclip_min"]).reshape(-1)[0]))
+            assert np.isfinite(float(np.asarray(meta["preclip_max"]).reshape(-1)[0]))
+            assert np.isfinite(float(np.asarray(meta["postclip_min"]).reshape(-1)[0]))
+            assert np.isfinite(float(np.asarray(meta["postclip_max"]).reshape(-1)[0]))
+            assert np.isfinite(float(np.asarray(meta["mass_correction"]).reshape(-1)[0]))
+            assert float(np.asarray(meta["initial_tracer_mass"]).reshape(-1)[0]) > 0.0
+
+            assert _read_text_scalar(meta["tracer_name"]) == "cme_fraction"
+            assert "Mass fraction" in _read_text_scalar(meta["description"])
+            assert "[0, 1]" in _read_text_scalar(meta["intended_range"])
+            assert "q_cme = rho * C_cme" in _read_text_scalar(meta["evolved_conserved_quantity"])
+
+            budget = f["cme_fraction_budget"]
+            times = np.array(f["time/sim_time"])
+            for key in TRACER_BUDGET:
+                assert key in budget, f"Missing tracer budget field: {key}"
+                values = np.array(budget[key])
+                assert values.shape == times.shape, f"Tracer budget field {key} is not time-aligned"
+                assert np.isfinite(values).all(), f"Tracer budget field {key} contains non-finite values"
+
+    def test_nontracer_outputs_may_omit_cme_fraction(self, run_sim):
+        h5 = run_sim(problem_type=1, N=N_TEST, h5_name="ot_without_tracer_group.h5")
+        with h5py.File(h5, "r") as f:
+            assert "cme_fraction" not in f, "Legacy/nontracer problems should not write cme_fraction snapshots"
+            if "cme_fraction_metadata" in f:
+                enabled = int(np.asarray(f["cme_fraction_metadata/enabled"]).reshape(-1)[0])
+                assert enabled == 0, "Nontracer metadata should report enabled = 0"
+
+    def test_analysis_reader_handles_missing_tracer_group(self, run_sim, tmp_path):
+        h5 = run_sim(problem_type=1, N=N_TEST, h5_name="legacy_no_tracer.h5")
+        log = tmp_path / "legacy.log"
+        log.write_text("10%:  t = 0.010, avg(|divB|) = 1.0E-12\n")
+
+        data = analyze_wind_tunnel.read_run(h5)
+        _, divb, timing = analyze_wind_tunnel.parse_stdout_log(log)
+        rows = analyze_wind_tunnel.summarize_run(
+            data,
+            divb,
+            {"rho": 1.0, "pth": 1.0, "vx": -1.5, "bx": 1.0},
+            strip_cells=4,
+        )
+
+        assert data["has_tracer"] is False
+        assert rows[0]["tracer_available"] == 0
+        assert rows[0]["tracer_budget_available"] == 0
+        assert timing["wall_time_status"] == "unavailable"
+
+    def test_analysis_timing_prefers_metadata_when_log_lacks_wall_time(self, tmp_path):
+        log = tmp_path / "run.log"
+        metadata = tmp_path / "run_metadata.json"
+        log.write_text("20%:  t = 0.020, avg(|divB|) = 2.0E-12\n")
+        metadata.write_text('{"elapsed_seconds": 1.25}')
+
+        _, _, timing = analyze_wind_tunnel.parse_stdout_log(log)
+        assert timing["wall_time_status"] == "parsed"
+        assert timing["wall_time_source"] == f"metadata:{metadata.name}"
+        assert abs(timing["wall_time_s"] - 1.25) < 1.0e-12
+
+    def test_analysis_timing_marks_failed_parse(self, tmp_path):
+        log = tmp_path / "broken_time.log"
+        log.write_text("real not-a-number\nuser 0.1\nsys 0.0\n")
+
+        _, _, timing = analyze_wind_tunnel.parse_stdout_log(log)
+        assert timing["wall_time_status"] == "failed_parse"
+        assert timing["wall_time_source"] == "log"

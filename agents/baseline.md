@@ -124,6 +124,16 @@ This page separates commands that are documented by the repository from what was
 - `Unknown`: `python scripts/run_mhd_MC.py` was not executed because it is a long-running batch helper (`N_RUNS = 1000`) and is outside smoke-test scope.
 - `Unknown`: `python3 scripts/run_tests.py --physics`, `--stress`, `--validation`, and `--all` were not run end-to-end in these tasks; only the single formal validation node `tests/validation/test_validation.py::TestOTConvergence::test_convergence` was run directly.
 
+## Passive Tracer Validation On 2026-06-21
+- `Verified`: On branch `codex/feature/passive-cme-tracer`, `h5fc -show` resolved to Homebrew `gfortran` plus `/opt/homebrew/include` and `/opt/homebrew/lib` HDF5 paths, and `.venv/bin/python -c "import pytest, numpy, h5py, matplotlib; print('environment OK')"` succeeded.
+- `Verified`: `make tests FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''` and `make all FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS=''` both succeeded after the passive-tracer budget and HDF5 updates.
+- `Verified`: The direct Fortran unit-test executables `tests/fortran/test_change_states`, `test_field_ops`, `test_bcs`, and `test_tracer` all passed; `test_tracer` now covers tracer flux consistency for `C0 in {0, 0.25, 1}`, multi-resolution periodic transport (`N=32,64,128`), open-boundary budget closure, clipping thresholds, and exact MHD passivity.
+- `Verified`: `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed with `14` structural pytest cases, including the tracer budget schema and analysis-timing utility checks.
+- `Verified`: `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --physics` passed with `16` physics pytest cases, including the expanded wind-tunnel tracer budget regression.
+- `Verified`: The exact wind-tunnel tracer node `.venv/bin/python -m pytest -vv -s tests/physics/test_wind_tunnel.py::test_wind_tunnel_problem_runs_and_cloud_moves_left` passed.
+- `Verified`: The fixed-time wind-tunnel sweep `N=64/128/256` completed with `/usr/bin/time -p` wall times `1.37 s`, `12.52 s`, and `109.62 s`; artifacts were written under `outputs/passive_tracer_validation/resolution/`.
+- `Verified`: The generated fixed-time summary reports budget-closure errors of order `1e-14` or smaller at all sampled times, mass fractions `0.97754/0.97374/0.97164` at `t=0.50`, and late-time remnant fractions `0.06338/0.03928/0.02616` at `t=1.00` for `N=64/128/256`.
+
 ## Practical Implications
 - `Verified`: The first reproducible, end-to-end CHIMERA smoke run has now been established on this Apple Silicon macOS machine.
 - `Verified`: The original `ld: library 'System' not found` failure came from an outdated Homebrew GCC whose built-in sysroot pointed at a removed `MacOSX12.sdk`.

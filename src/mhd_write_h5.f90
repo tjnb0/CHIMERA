@@ -11,7 +11,14 @@ module mhd_write_h5
 contains
 
     subroutine write_prims_to_hdf5(filename, rho_dat, P_dat, Bx_dat, By_dat, Vx_dat, Vy_dat, &
-                                   time_dat, gamma_val, M_s_val, beta_val)
+                                   time_dat, gamma_val, M_s_val, beta_val, cme_fraction_dat,  &
+                                   tracer_enabled_flag, cme_inflow_fraction_val,                &
+                                   tracer_pre_min_val, tracer_pre_max_val,                      &
+                                   tracer_post_min_val, tracer_post_max_val,                    &
+                                   tracer_mass_correction_val, initial_tracer_mass_val,         &
+                                   tracer_boundary_net_dat,                                      &
+                                   tracer_boundary_xlo_dat, tracer_boundary_xhi_dat,            &
+                                   tracer_boundary_ylo_dat, tracer_boundary_yhi_dat)
         implicit none
 
         character(len=*), intent(in) :: filename
@@ -19,16 +26,34 @@ contains
         real(kind=8), dimension(:,:,:), intent(in) :: rho_dat, P_dat, Bx_dat, By_dat, Vx_dat, Vy_dat
         real(kind=8), dimension(:), intent(in) :: time_dat
         real(kind=8), intent(in) :: gamma_val, M_s_val, beta_val
+        real(kind=8), dimension(:,:,:), intent(in), optional :: cme_fraction_dat
+        logical, intent(in), optional :: tracer_enabled_flag
+        real(kind=8), intent(in), optional :: cme_inflow_fraction_val
+        real(kind=8), intent(in), optional :: tracer_pre_min_val, tracer_pre_max_val
+        real(kind=8), intent(in), optional :: tracer_post_min_val, tracer_post_max_val
+        real(kind=8), intent(in), optional :: tracer_mass_correction_val
+        real(kind=8), intent(in), optional :: initial_tracer_mass_val
+        real(kind=8), dimension(:), intent(in), optional :: tracer_boundary_net_dat
+        real(kind=8), dimension(:), intent(in), optional :: tracer_boundary_xlo_dat
+        real(kind=8), dimension(:), intent(in), optional :: tracer_boundary_xhi_dat
+        real(kind=8), dimension(:), intent(in), optional :: tracer_boundary_ylo_dat
+        real(kind=8), dimension(:), intent(in), optional :: tracer_boundary_yhi_dat
         
         integer :: error
         integer(HSIZE_T) :: data_dims(2), time_dims(1), scalar_dims(1)
         integer(HID_T)   :: file_id, group_id1, group_id2, group_id3, group_id4, group_id5
-        integer(HID_T)   :: group_id6, group_id7, group_id_params
+        integer(HID_T)   :: group_id6, group_id7, group_id8, group_id_params, group_id_meta, group_id_budget
         integer(HID_T)   :: dspace_id, dset_id
         integer :: i
+        logical :: write_tracer_group, write_tracer_metadata, write_tracer_budget
 
         ! Initialize error
         error = 0  
+        write_tracer_group = present(cme_fraction_dat) .and. present(tracer_enabled_flag) .and. tracer_enabled_flag
+        write_tracer_metadata = present(tracer_enabled_flag)
+        write_tracer_budget = write_tracer_group .and. present(tracer_boundary_net_dat) .and. present(tracer_boundary_xlo_dat) .and. &
+                              present(tracer_boundary_xhi_dat) .and. present(tracer_boundary_ylo_dat) .and. &
+                              present(tracer_boundary_yhi_dat)
 
         ! Open interface
         call h5open_f(error)
@@ -49,6 +74,9 @@ contains
         call h5gcreate_f(file_id, "Vy", group_id6, error)
         call h5gcreate_f(file_id, "time", group_id7, error)
         call h5gcreate_f(file_id, "parameters", group_id_params, error)
+        if (write_tracer_group) call h5gcreate_f(file_id, "cme_fraction", group_id8, error)
+        if (write_tracer_metadata) call h5gcreate_f(file_id, "cme_fraction_metadata", group_id_meta, error)
+        if (write_tracer_budget) call h5gcreate_f(file_id, "cme_fraction_budget", group_id_budget, error)
         if (error /= 0) then
             print *, "Error creating groups"
             stop
@@ -145,6 +173,20 @@ contains
             end if
             call h5dclose_f(dset_id, error)
 
+            if (write_tracer_group) then
+                call h5dcreate_f(group_id8, "SNAPSHOT"//trim(int_string), H5T_NATIVE_DOUBLE, dspace_id, dset_id, error)
+                if (error /= 0) then
+                    print *, "Error creating dataset for cme_fraction"
+                    stop
+                end if
+                call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, cme_fraction_dat(i, :, :), data_dims, error)
+                if (error /= 0) then
+                    print *, "Error writing data for cme_fraction"
+                    stop
+                end if
+                call h5dclose_f(dset_id, error)
+            end if
+
             call h5sclose_f(dspace_id, error)
 
         end do
@@ -178,6 +220,57 @@ contains
         
         call h5sclose_f(dspace_id, error)
 
+        if (write_tracer_metadata) then
+            call write_string_dataset(group_id_meta, "tracer_name", "cme_fraction")
+            call write_string_dataset(group_id_meta, "description", "Mass fraction of cloud/CME-origin material")
+            call write_string_dataset(group_id_meta, "intended_range", "[0, 1]")
+            call write_string_dataset(group_id_meta, "evolved_conserved_quantity", "q_cme = rho * C_cme")
+            call write_integer_scalar_dataset(group_id_meta, "enabled", merge(1, 0, tracer_enabled_flag))
+            if (present(cme_inflow_fraction_val)) then
+                call write_real_scalar_dataset(group_id_meta, "ambient_inflow_fraction", cme_inflow_fraction_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "ambient_inflow_fraction", 0.0d0)
+            end if
+            if (present(tracer_pre_min_val)) then
+                call write_real_scalar_dataset(group_id_meta, "preclip_min", tracer_pre_min_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "preclip_min", 0.0d0)
+            end if
+            if (present(tracer_pre_max_val)) then
+                call write_real_scalar_dataset(group_id_meta, "preclip_max", tracer_pre_max_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "preclip_max", 0.0d0)
+            end if
+            if (present(tracer_post_min_val)) then
+                call write_real_scalar_dataset(group_id_meta, "postclip_min", tracer_post_min_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "postclip_min", 0.0d0)
+            end if
+            if (present(tracer_post_max_val)) then
+                call write_real_scalar_dataset(group_id_meta, "postclip_max", tracer_post_max_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "postclip_max", 0.0d0)
+            end if
+            if (present(tracer_mass_correction_val)) then
+                call write_real_scalar_dataset(group_id_meta, "mass_correction", tracer_mass_correction_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "mass_correction", 0.0d0)
+            end if
+            if (present(initial_tracer_mass_val)) then
+                call write_real_scalar_dataset(group_id_meta, "initial_tracer_mass", initial_tracer_mass_val)
+            else
+                call write_real_scalar_dataset(group_id_meta, "initial_tracer_mass", 0.0d0)
+            end if
+        end if
+
+        if (write_tracer_budget) then
+            call write_real_vector_dataset(group_id_budget, "net_domain_mass_change", tracer_boundary_net_dat)
+            call write_real_vector_dataset(group_id_budget, "xlo_domain_mass_change", tracer_boundary_xlo_dat)
+            call write_real_vector_dataset(group_id_budget, "xhi_domain_mass_change", tracer_boundary_xhi_dat)
+            call write_real_vector_dataset(group_id_budget, "ylo_domain_mass_change", tracer_boundary_ylo_dat)
+            call write_real_vector_dataset(group_id_budget, "yhi_domain_mass_change", tracer_boundary_yhi_dat)
+        end if
+
         ! Close groups and file
         call h5gclose_f(group_id1, error)
         call h5gclose_f(group_id2, error)
@@ -186,11 +279,94 @@ contains
         call h5gclose_f(group_id5, error)
         call h5gclose_f(group_id6, error)
         call h5gclose_f(group_id7, error)
+        if (write_tracer_group) call h5gclose_f(group_id8, error)
         call h5gclose_f(group_id_params, error)
+        if (write_tracer_metadata) call h5gclose_f(group_id_meta, error)
+        if (write_tracer_budget) call h5gclose_f(group_id_budget, error)
         call h5fclose_f(file_id, error)
 
         call h5close_f(error)
 
     end subroutine write_prims_to_hdf5
+
+
+    subroutine write_real_scalar_dataset(group_id, dataset_name, value)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        real(kind=8), intent(in) :: value
+
+        integer :: error
+        integer(HSIZE_T) :: scalar_dims(1)
+        integer(HID_T) :: dspace_id, dset_id
+
+        scalar_dims(1) = 1
+        call h5screate_simple_f(1, scalar_dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, H5T_NATIVE_DOUBLE, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, value, scalar_dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+    end subroutine write_real_scalar_dataset
+
+
+    subroutine write_real_vector_dataset(group_id, dataset_name, values)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        real(kind=8), dimension(:), intent(in) :: values
+
+        integer :: error
+        integer(HSIZE_T) :: vector_dims(1)
+        integer(HID_T) :: dspace_id, dset_id
+
+        vector_dims(1) = size(values)
+        call h5screate_simple_f(1, vector_dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, H5T_NATIVE_DOUBLE, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, values, vector_dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+    end subroutine write_real_vector_dataset
+
+
+    subroutine write_integer_scalar_dataset(group_id, dataset_name, value)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        integer, intent(in) :: value
+
+        integer :: error
+        integer(HSIZE_T) :: scalar_dims(1)
+        integer(HID_T) :: dspace_id, dset_id
+
+        scalar_dims(1) = 1
+        call h5screate_simple_f(1, scalar_dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, H5T_NATIVE_INTEGER, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, value, scalar_dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+    end subroutine write_integer_scalar_dataset
+
+
+    subroutine write_string_dataset(group_id, dataset_name, value)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        character(len=*), intent(in) :: value
+
+        integer :: error
+        integer(HSIZE_T) :: dims(1)
+        integer(HID_T) :: dspace_id, dset_id, type_id
+        integer(SIZE_T) :: str_size
+        character(len=max(1, len_trim(value))) :: text_out
+
+        text_out = trim(value)
+        str_size = len(text_out)
+        dims(1) = 1
+
+        call h5tcopy_f(H5T_FORTRAN_S1, type_id, error)
+        call h5tset_size_f(type_id, str_size, error)
+        call h5screate_simple_f(1, dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, type_id, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, type_id, text_out, dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+        call h5tclose_f(type_id, error)
+    end subroutine write_string_dataset
 
 end module mhd_write_h5
