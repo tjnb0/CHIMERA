@@ -237,14 +237,14 @@ def plot_morphology(runs_by_resolution, output_path, target_times):
             idx, actual_time = closest_index(bundle["data"]["times"], target_time)
             field = bundle["data"]["cme_fraction"][idx]
             fields.append(field)
-            indices[(row_idx, col_idx)] = (field, actual_time, resolution)
+            indices[(row_idx, col_idx)] = (field, actual_time, resolution, awt.physical_extent(bundle["data"]["domain"]))
     vmin = min(float(field.min()) for field in fields)
     vmax = max(float(field.max()) for field in fields)
     for row_idx in range(len(target_times)):
         for col_idx in range(3):
             ax = np.atleast_2d(axes)[row_idx, col_idx]
-            field, actual_time, resolution = indices[(row_idx, col_idx)]
-            im = ax.imshow(field, origin="lower", extent=(0, 1, 0, 1), aspect="equal", vmin=vmin, vmax=vmax, interpolation="nearest", cmap="viridis")
+            field, actual_time, resolution, extent = indices[(row_idx, col_idx)]
+            im = ax.imshow(field, origin="lower", extent=extent, aspect="equal", vmin=vmin, vmax=vmax, interpolation="nearest", cmap="viridis")
             ax.set_title(f"N={resolution}, t={actual_time:.2f}")
             ax.set_xlabel("x")
             ax.set_ylabel("y")

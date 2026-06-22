@@ -13,7 +13,8 @@ module mhd_config
     integer :: N                       ! Number of points on square grid
     character(len=255) :: out_path     ! Output directory
     character(len=255) :: h5_filename  ! Output filename
-    real(8), parameter :: tEnd = 1.0d0 ! Simulation end time
+    real(8), parameter :: default_tEnd = 1.0d0 ! Default simulation end time
+    real(8) :: tEnd = default_tEnd            ! Runtime simulation end time
 
     ! Params for HD plots with good time evolution
     ! - OT Vortex: N = 3000, tEnd = 0.5
@@ -50,11 +51,13 @@ module mhd_config
 
     ! Do not change
     real(8), parameter :: tOut        = 0.01d0                ! Interval for writing data to files
-    real(8), parameter :: outInterval = 0.01d0 * tEnd         ! Interval to output time stamps
+    real(8) :: outInterval = 0.01d0 * default_tEnd            ! Interval to output time stamps
     real(8), parameter :: pi    = 3.1415926535897932d0        ! pi
     real(8), parameter :: twoPi = 6.2831853071795865d0        ! 2 * pi
     real(8), parameter :: fourPi = 12.566370614359173d0       ! 4 * pi
-    real(8), parameter :: boxsize    = 1.0d0                  ! Size of the simulation box
+    real(8), parameter :: boxsize    = 1.0d0                  ! Legacy default square-domain length
+    real(8), parameter :: default_domain_min = 0.0d0
+    real(8), parameter :: default_domain_max = boxsize
     real(8), parameter :: courant_fac = 0.3d0                 ! CFL safety factor
     real(8), parameter :: P_floor   = 1.0d-12                 ! Minimum absolute pressure floor
     real(8), parameter :: rho_floor = 1.0d-12                 ! Minimum density floor

@@ -21,7 +21,7 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - Numerical or scientific-behavior tasks:
   Read [scientific_contract.md](scientific_contract.md), [baseline.md](baseline.md), and [open_questions.md](open_questions.md) before proposing changes.
 - Passive-tracer or material-tracking tasks:
-  Read [passive_cme_tracer.md](passive_cme_tracer.md), [wind_tunnel_problem.md](wind_tunnel_problem.md), and [scientific_contract.md](scientific_contract.md) before changing source or analysis.
+  Read [passive_cme_tracer.md](passive_cme_tracer.md), [wind_tunnel_problem.md](wind_tunnel_problem.md), [wind_tunnel_test_matrix.md](wind_tunnel_test_matrix.md), and [scientific_contract.md](scientific_contract.md) before changing source or analysis.
 - Performance or experiment tasks:
   Read [codebase_overview.md](codebase_overview.md), [baseline.md](baseline.md), and [development_workflow.md](development_workflow.md).
 
@@ -31,6 +31,7 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - [baseline.md](baseline.md): what is documented by the repo versus what was actually checked on this machine.
 - [scientific_contract.md](scientific_contract.md): behaviors and artifacts that future work must preserve unless explicitly authorized.
 - [wind_tunnel_problem.md](wind_tunnel_problem.md): nominal ram-pressure wind-tunnel setup, commands, diagnostics, and current limits.
+- [wind_tunnel_test_matrix.md](wind_tunnel_test_matrix.md): permanent wind-tunnel regressions versus the slower scientific matrix and figure-generation surface.
 - [passive_cme_tracer.md](passive_cme_tracer.md): passive cloud/CME tracer design, boundary semantics, HDF5 schema, and future-extension guidance.
 - [development_workflow.md](development_workflow.md): branch policy and task-branch verification workflow.
 - [lessons_learned.md](lessons_learned.md): small set of reusable findings discovered while working in this repo.
@@ -40,6 +41,6 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - [tasks/TEMPLATE.md](tasks/TEMPLATE.md): task brief template for future work.
 
 ## Current State
-- `Verified`: On 2026-06-20, this workspace was created from the `codex/dev` branch after repository inspection, Git status checks, and non-invasive command verification.
-- `Verified`: No source files, Python scripts, tests, reference data, or scientific behavior were edited to create this workspace.
-- `Unknown`: A full build and full test run have not yet been completed on this machine; see [baseline.md](baseline.md).
+- `Verified`: On 2026-06-22, the workspace reflects the expanded square-domain wind-tunnel work on top of `codex/dev`, including named `problem_type=6` cases, domain metadata, and magnetic-matrix analysis tooling.
+- `Verified`: The non-stress acceptance pass completed on this machine with the macOS/HDF5 override environment documented in [build_and_test.md](build_and_test.md).
+- `Verified`: The stress suite remains intentionally separate from this task; see [build_and_test.md](build_and_test.md) for its scope and cost.

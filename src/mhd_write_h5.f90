@@ -4,6 +4,14 @@ module mhd_write_h5
     !          a single HDF5 output file with physics parameters
     !--------------------------------------------------------------------
     use hdf5
+    use mhd_config, only: N, problem_type, BC_PERIODIC, BC_FIXED, BC_OUTFLOW, BC_INFLOW
+    use mhd_init, only: domain_min, domain_max, domain_length, dx, gamma_actual, wind_case_name, wind_case_argument, &
+                        wind_case_metadata_active, wind_pressure_equilibrium, &
+                        wind_cloud_center_x, wind_cloud_center_y, wind_cloud_radius, wind_interface_width, &
+                        wind_density_contrast, wind_ambient_rho, wind_ambient_pth, wind_ambient_vx, wind_ambient_vy, &
+                        wind_ambient_bx, wind_ambient_by, wind_cloud_vx, wind_cloud_vy, wind_sonic_mach, &
+                        wind_alfven_mach, wind_fast_mach, wind_beta, wind_ram_pressure, wind_cloud_crushing_time, &
+                        wind_final_time, wind_cells_per_radius, BC_xlo, BC_xhi, BC_ylo, BC_yhi
     implicit none
     private
     public write_prims_to_hdf5
@@ -43,9 +51,10 @@ contains
         integer(HSIZE_T) :: data_dims(2), time_dims(1), scalar_dims(1)
         integer(HID_T)   :: file_id, group_id1, group_id2, group_id3, group_id4, group_id5
         integer(HID_T)   :: group_id6, group_id7, group_id8, group_id_params, group_id_meta, group_id_budget
+        integer(HID_T)   :: group_id_domain, group_id_wind
         integer(HID_T)   :: dspace_id, dset_id
         integer :: i
-        logical :: write_tracer_group, write_tracer_metadata, write_tracer_budget
+        logical :: write_tracer_group, write_tracer_metadata, write_tracer_budget, write_wind_metadata
 
         ! Initialize error
         error = 0  
@@ -54,6 +63,7 @@ contains
         write_tracer_budget = write_tracer_group .and. present(tracer_boundary_net_dat) .and. present(tracer_boundary_xlo_dat) .and. &
                               present(tracer_boundary_xhi_dat) .and. present(tracer_boundary_ylo_dat) .and. &
                               present(tracer_boundary_yhi_dat)
+        write_wind_metadata = problem_type == 6 .and. wind_case_metadata_active
 
         ! Open interface
         call h5open_f(error)
@@ -74,9 +84,11 @@ contains
         call h5gcreate_f(file_id, "Vy", group_id6, error)
         call h5gcreate_f(file_id, "time", group_id7, error)
         call h5gcreate_f(file_id, "parameters", group_id_params, error)
+        call h5gcreate_f(file_id, "domain_metadata", group_id_domain, error)
         if (write_tracer_group) call h5gcreate_f(file_id, "cme_fraction", group_id8, error)
         if (write_tracer_metadata) call h5gcreate_f(file_id, "cme_fraction_metadata", group_id_meta, error)
         if (write_tracer_budget) call h5gcreate_f(file_id, "cme_fraction_budget", group_id_budget, error)
+        if (write_wind_metadata) call h5gcreate_f(file_id, "wind_tunnel_metadata", group_id_wind, error)
         if (error /= 0) then
             print *, "Error creating groups"
             stop
@@ -220,6 +232,12 @@ contains
         
         call h5sclose_f(dspace_id, error)
 
+        call write_real_scalar_dataset(group_id_domain, "domain_min", domain_min)
+        call write_real_scalar_dataset(group_id_domain, "domain_max", domain_max)
+        call write_real_scalar_dataset(group_id_domain, "domain_length", domain_length)
+        call write_integer_scalar_dataset(group_id_domain, "N", N)
+        call write_real_scalar_dataset(group_id_domain, "dx", dx)
+
         if (write_tracer_metadata) then
             call write_string_dataset(group_id_meta, "tracer_name", "cme_fraction")
             call write_string_dataset(group_id_meta, "description", "Mass fraction of cloud/CME-origin material")
@@ -263,6 +281,38 @@ contains
             end if
         end if
 
+        if (write_wind_metadata) then
+            call write_string_dataset(group_id_wind, "wind_case", trim(wind_case_name))
+            call write_string_dataset(group_id_wind, "wind_case_argument", trim(wind_case_argument))
+            call write_integer_scalar_dataset(group_id_wind, "pressure_equilibrium", merge(1, 0, wind_pressure_equilibrium))
+            call write_real_scalar_dataset(group_id_wind, "cloud_center_x", wind_cloud_center_x)
+            call write_real_scalar_dataset(group_id_wind, "cloud_center_y", wind_cloud_center_y)
+            call write_real_scalar_dataset(group_id_wind, "cloud_radius", wind_cloud_radius)
+            call write_real_scalar_dataset(group_id_wind, "interface_width", wind_interface_width)
+            call write_real_scalar_dataset(group_id_wind, "density_contrast", wind_density_contrast)
+            call write_real_scalar_dataset(group_id_wind, "ambient_rho", wind_ambient_rho)
+            call write_real_scalar_dataset(group_id_wind, "ambient_thermal_pressure", wind_ambient_pth)
+            call write_real_scalar_dataset(group_id_wind, "ambient_vx", wind_ambient_vx)
+            call write_real_scalar_dataset(group_id_wind, "ambient_vy", wind_ambient_vy)
+            call write_real_scalar_dataset(group_id_wind, "ambient_bx", wind_ambient_bx)
+            call write_real_scalar_dataset(group_id_wind, "ambient_by", wind_ambient_by)
+            call write_real_scalar_dataset(group_id_wind, "cloud_initial_vx", wind_cloud_vx)
+            call write_real_scalar_dataset(group_id_wind, "cloud_initial_vy", wind_cloud_vy)
+            call write_real_scalar_dataset(group_id_wind, "gamma", gamma_actual)
+            call write_real_scalar_dataset(group_id_wind, "beta", wind_beta)
+            call write_real_scalar_dataset(group_id_wind, "sonic_mach", wind_sonic_mach)
+            call write_real_scalar_dataset(group_id_wind, "alfven_mach", wind_alfven_mach)
+            call write_real_scalar_dataset(group_id_wind, "fast_mach", wind_fast_mach)
+            call write_real_scalar_dataset(group_id_wind, "ram_pressure", wind_ram_pressure)
+            call write_real_scalar_dataset(group_id_wind, "cloud_crushing_time", wind_cloud_crushing_time)
+            call write_real_scalar_dataset(group_id_wind, "final_time", wind_final_time)
+            call write_real_scalar_dataset(group_id_wind, "cells_per_cloud_radius", wind_cells_per_radius)
+            call write_string_dataset(group_id_wind, "boundary_xlo", boundary_name(BC_xlo))
+            call write_string_dataset(group_id_wind, "boundary_xhi", boundary_name(BC_xhi))
+            call write_string_dataset(group_id_wind, "boundary_ylo", boundary_name(BC_ylo))
+            call write_string_dataset(group_id_wind, "boundary_yhi", boundary_name(BC_yhi))
+        end if
+
         if (write_tracer_budget) then
             call write_real_vector_dataset(group_id_budget, "net_domain_mass_change", tracer_boundary_net_dat)
             call write_real_vector_dataset(group_id_budget, "xlo_domain_mass_change", tracer_boundary_xlo_dat)
@@ -279,10 +329,12 @@ contains
         call h5gclose_f(group_id5, error)
         call h5gclose_f(group_id6, error)
         call h5gclose_f(group_id7, error)
+        call h5gclose_f(group_id_domain, error)
         if (write_tracer_group) call h5gclose_f(group_id8, error)
         call h5gclose_f(group_id_params, error)
         if (write_tracer_metadata) call h5gclose_f(group_id_meta, error)
         if (write_tracer_budget) call h5gclose_f(group_id_budget, error)
+        if (write_wind_metadata) call h5gclose_f(group_id_wind, error)
         call h5fclose_f(file_id, error)
 
         call h5close_f(error)
@@ -342,6 +394,25 @@ contains
         call h5dclose_f(dset_id, error)
         call h5sclose_f(dspace_id, error)
     end subroutine write_integer_scalar_dataset
+
+
+    pure function boundary_name(flag) result(name)
+        integer, intent(in) :: flag
+        character(len=16) :: name
+
+        select case (flag)
+            case (BC_PERIODIC)
+                name = "periodic"
+            case (BC_FIXED)
+                name = "fixed"
+            case (BC_OUTFLOW)
+                name = "outflow"
+            case (BC_INFLOW)
+                name = "inflow"
+            case default
+                name = "unknown"
+        end select
+    end function boundary_name
 
 
     subroutine write_string_dataset(group_id, dataset_name, value)

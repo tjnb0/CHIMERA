@@ -63,7 +63,7 @@ def run_sim(built_executable, tmp_path):
                      extra_args=[-1.0, 0.1])   # M_s random, low-beta
     """
     def _run(problem_type, N, seed=0, h5_name=None, timeout=180,
-             extra_args=None):
+             extra_args=None, return_result=False):
         if h5_name is None:
             h5_name = f"test_p{problem_type}_N{N}_s{seed}.h5"
         out_dir = str(tmp_path) + os.sep
@@ -92,6 +92,13 @@ def run_sim(built_executable, tmp_path):
         if not h5_path.exists():
             pytest.fail(f"HDF5 not found after simulation: {h5_path}\n"
                         f"stdout: {result.stdout}")
+        if return_result:
+            return {
+                "h5_path": h5_path,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "cmd": cmd,
+            }
         return h5_path
 
     return _run

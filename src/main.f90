@@ -45,6 +45,7 @@ program main
     if (allocated(X))    deallocate(X)
     if (allocated(Y))    deallocate(Y)
     if (allocated(xlin)) deallocate(xlin)
+    if (allocated(xlin_node)) deallocate(xlin_node)
     if (allocated(Az))   deallocate(Az)
 
     call run_simulation()

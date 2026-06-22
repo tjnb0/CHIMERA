@@ -16,6 +16,38 @@ import h5py
 FIELDS  = ["rho", "P", "Bx", "By", "Vx", "Vy"]
 N_TEST  = 32
 PARAMS  = ["parameters/gamma", "parameters/M_s", "parameters/beta"]
+DOMAIN_META = ["domain_min", "domain_max", "domain_length", "N", "dx"]
+WIND_META = [
+    "wind_case",
+    "wind_case_argument",
+    "pressure_equilibrium",
+    "cloud_center_x",
+    "cloud_center_y",
+    "cloud_radius",
+    "interface_width",
+    "density_contrast",
+    "ambient_rho",
+    "ambient_thermal_pressure",
+    "ambient_vx",
+    "ambient_vy",
+    "ambient_bx",
+    "ambient_by",
+    "cloud_initial_vx",
+    "cloud_initial_vy",
+    "gamma",
+    "beta",
+    "sonic_mach",
+    "alfven_mach",
+    "fast_mach",
+    "ram_pressure",
+    "cloud_crushing_time",
+    "final_time",
+    "cells_per_cloud_radius",
+    "boundary_xlo",
+    "boundary_xhi",
+    "boundary_ylo",
+    "boundary_yhi",
+]
 TRACER_META = [
     "tracer_name",
     "description",
@@ -78,6 +110,16 @@ class TestHDF5Structure:
         with h5py.File(h5, "r") as f:
             for param in PARAMS:
                 assert param in f, f"Missing parameter: {param}"
+
+    def test_domain_metadata_present(self, run_sim):
+        h5 = run_sim(problem_type=1, N=N_TEST, h5_name="ot_domain_metadata.h5")
+        with h5py.File(h5, "r") as f:
+            assert "domain_metadata" in f, "Missing domain_metadata group"
+            meta = f["domain_metadata"]
+            for key in DOMAIN_META:
+                assert key in meta, f"Missing domain metadata field: {key}"
+                values = np.asarray(meta[key]).reshape(-1)
+                assert np.isfinite(values).all(), f"Domain metadata field {key} contains non-finite values"
 
     def test_snapshot_shape_matches_N(self, run_sim):
         """Every snapshot must be exactly (N, N)."""
@@ -166,6 +208,7 @@ class TestHDF5Structure:
             assert "cme_fraction" in f, "Tracer-enabled wind-tunnel output is missing cme_fraction"
             assert "cme_fraction_metadata" in f, "Tracer-enabled wind-tunnel output is missing tracer metadata"
             assert "cme_fraction_budget" in f, "Tracer-enabled wind-tunnel output is missing tracer budget history"
+            assert "wind_tunnel_metadata" in f, "Wind-tunnel output is missing wind_tunnel_metadata"
 
             rho_keys = _snapshot_keys(f["rho"])
             cme_keys = _snapshot_keys(f["cme_fraction"])
@@ -206,6 +249,14 @@ class TestHDF5Structure:
                 values = np.array(budget[key])
                 assert values.shape == times.shape, f"Tracer budget field {key} is not time-aligned"
                 assert np.isfinite(values).all(), f"Tracer budget field {key} contains non-finite values"
+
+            wind = f["wind_tunnel_metadata"]
+            for key in WIND_META:
+                assert key in wind, f"Missing wind metadata field: {key}"
+            assert _read_text_scalar(wind["wind_case"]) == "baseline"
+            assert _read_text_scalar(wind["wind_case_argument"]) == ""
+            assert _read_text_scalar(wind["boundary_xlo"]) == "outflow"
+            assert _read_text_scalar(wind["boundary_xhi"]) == "inflow"
 
     def test_nontracer_outputs_may_omit_cme_fraction(self, run_sim):
         h5 = run_sim(problem_type=1, N=N_TEST, h5_name="ot_without_tracer_group.h5")

@@ -1,6 +1,7 @@
 module mhd_init
     use mhd_config
     use mhd_field_ops
+    use, intrinsic :: ieee_arithmetic, only: ieee_positive_inf, ieee_value
 
     !----------------------------------------------------------------------------
     ! Purpose: Declare and allocate all variables (mesh, time, fluid, field, etc)
@@ -18,18 +19,49 @@ module mhd_init
     real(8) :: t                                     ! Current simulation time
     real(8) :: dt                                    ! Current time step size
     real(8) :: gamma                                 ! Ratio of specific heats for ideal MHD
+    real(8) :: domain_min = default_domain_min       ! Square-domain lower bound in x and y
+    real(8) :: domain_max = default_domain_max       ! Square-domain upper bound in x and y
+    real(8) :: domain_length = default_domain_max - default_domain_min
     real(8), allocatable :: xlin(:)                  ! Cell-centered x-coordinates 
     real(8), allocatable :: xlin_node(:)             ! Node-centered x-coordinates
     real(8), allocatable :: X(:,:), Y(:,:)           ! Cell-centered grid coordinates
 
     ! Final output storage
-    integer :: Nsnap_max = int(tEnd / tOut) + 2
+    integer :: Nsnap_max = int(default_tEnd / tOut) + 2
     integer :: Nsnap
     real(8), allocatable :: rho_all(:,:,:), P_all(:,:,:)
     real(8), allocatable :: Bx_all(:,:,:), By_all(:,:,:)
     real(8), allocatable :: Vx_all(:,:,:), Vy_all(:,:,:)
     real(8), allocatable :: time_all(:)
     real(8) :: gamma_actual, beta_actual, M_s_actual    
+    character(len=64) :: wind_case_name = "not_applicable"
+    character(len=64) :: wind_case_argument = ""
+    logical :: wind_case_argument_is_explicit = .false.
+    logical :: wind_case_metadata_active = .false.
+    logical :: wind_pressure_equilibrium = .false.
+    real(8) :: wind_cloud_center_x = 0.0d0
+    real(8) :: wind_cloud_center_y = 0.0d0
+    real(8) :: wind_cloud_center_x_local = 0.0d0
+    real(8) :: wind_cloud_center_y_local = 0.0d0
+    real(8) :: wind_cloud_radius = 0.0d0
+    real(8) :: wind_interface_width = 0.0d0
+    real(8) :: wind_density_contrast = 0.0d0
+    real(8) :: wind_ambient_rho = 0.0d0
+    real(8) :: wind_ambient_pth = 0.0d0
+    real(8) :: wind_ambient_vx = 0.0d0
+    real(8) :: wind_ambient_vy = 0.0d0
+    real(8) :: wind_ambient_bx = 0.0d0
+    real(8) :: wind_ambient_by = 0.0d0
+    real(8) :: wind_cloud_vx = 0.0d0
+    real(8) :: wind_cloud_vy = 0.0d0
+    real(8) :: wind_sonic_mach = 0.0d0
+    real(8) :: wind_alfven_mach = 0.0d0
+    real(8) :: wind_fast_mach = 0.0d0
+    real(8) :: wind_beta = 0.0d0
+    real(8) :: wind_ram_pressure = 0.0d0
+    real(8) :: wind_cloud_crushing_time = 0.0d0
+    real(8) :: wind_cells_per_radius = 0.0d0
+    real(8) :: wind_final_time = default_tEnd
 
     ! Fluid and field variables (fluid, Bfield, potential, conserved vars, etc)
     real(8), allocatable :: rho(:,:)                 ! Cell-centered mass density 
@@ -101,6 +133,226 @@ module mhd_init
 contains
 
 
+    pure function lower_case(text) result(lowered)
+        character(len=*), intent(in) :: text
+        character(len=len(text)) :: lowered
+        integer :: idx, code
+
+        lowered = text
+        do idx = 1, len(text)
+            code = iachar(lowered(idx:idx))
+            if (code >= iachar('A') .and. code <= iachar('Z')) then
+                lowered(idx:idx) = achar(code + 32)
+            end if
+        end do
+    end function lower_case
+
+
+    subroutine apply_default_runtime_configuration()
+        domain_min = default_domain_min
+        domain_max = default_domain_max
+        domain_length = domain_max - domain_min
+        tEnd = default_tEnd
+        outInterval = 0.01d0 * tEnd
+        Nsnap_max = int(tEnd / tOut) + 2
+        target_M_s = -1.0d0
+        target_beta = -1.0d0
+        call clear_wind_tunnel_metadata()
+    end subroutine apply_default_runtime_configuration
+
+
+    subroutine clear_wind_tunnel_metadata()
+        wind_case_name = "not_applicable"
+        wind_case_argument = ""
+        wind_case_argument_is_explicit = .false.
+        wind_case_metadata_active = .false.
+        wind_pressure_equilibrium = .false.
+        wind_cloud_center_x = 0.0d0
+        wind_cloud_center_y = 0.0d0
+        wind_cloud_center_x_local = 0.0d0
+        wind_cloud_center_y_local = 0.0d0
+        wind_cloud_radius = 0.0d0
+        wind_interface_width = 0.0d0
+        wind_density_contrast = 0.0d0
+        wind_ambient_rho = 0.0d0
+        wind_ambient_pth = 0.0d0
+        wind_ambient_vx = 0.0d0
+        wind_ambient_vy = 0.0d0
+        wind_ambient_bx = 0.0d0
+        wind_ambient_by = 0.0d0
+        wind_cloud_vx = 0.0d0
+        wind_cloud_vy = 0.0d0
+        wind_sonic_mach = 0.0d0
+        wind_alfven_mach = 0.0d0
+        wind_fast_mach = 0.0d0
+        wind_beta = 0.0d0
+        wind_ram_pressure = 0.0d0
+        wind_cloud_crushing_time = 0.0d0
+        wind_cells_per_radius = 0.0d0
+        wind_final_time = default_tEnd
+    end subroutine clear_wind_tunnel_metadata
+
+
+    subroutine set_square_domain_and_runtime(domain_min_in, domain_max_in, t_end_in)
+        real(8), intent(in) :: domain_min_in, domain_max_in, t_end_in
+
+        if (domain_max_in <= domain_min_in) then
+            print *, "ERROR: domain_max must exceed domain_min for square-domain setup"
+            stop
+        end if
+        if (t_end_in <= 0.0d0) then
+            print *, "ERROR: final_time must be positive for square-domain setup"
+            stop
+        end if
+
+        domain_min = domain_min_in
+        domain_max = domain_max_in
+        domain_length = domain_max - domain_min
+        tEnd = t_end_in
+        outInterval = 0.01d0 * tEnd
+        Nsnap_max = int(tEnd / tOut) + 2
+    end subroutine set_square_domain_and_runtime
+
+
+    real(8) function safe_divide_or_inf(numerator, denominator)
+        real(8), intent(in) :: numerator, denominator
+
+        if (abs(denominator) > 1.0d-14) then
+            safe_divide_or_inf = numerator / denominator
+        else if (abs(numerator) <= 1.0d-14) then
+            safe_divide_or_inf = 0.0d0
+        else
+            safe_divide_or_inf = ieee_value(0.0d0, ieee_positive_inf)
+        end if
+    end function safe_divide_or_inf
+
+
+    subroutine finalize_wind_case_metadata()
+        real(8) :: gamma_case, b2, speed_rel, cs_w, va_sq, va, cax_sq, cf_sq, discrim
+
+        gamma_case = 5.0d0 / 3.0d0
+        b2 = wind_ambient_bx * wind_ambient_bx + wind_ambient_by * wind_ambient_by
+        speed_rel = sqrt((wind_ambient_vx - wind_cloud_vx)**2 + (wind_ambient_vy - wind_cloud_vy)**2)
+        cs_w = sqrt(gamma_case * wind_ambient_pth / max(wind_ambient_rho, 1.0d-16))
+        va_sq = b2 / max(wind_ambient_rho, 1.0d-16)
+        va = sqrt(max(va_sq, 0.0d0))
+        cax_sq = wind_ambient_bx * wind_ambient_bx / max(wind_ambient_rho, 1.0d-16)
+        discrim = (cs_w * cs_w + va_sq)**2 - 4.0d0 * cs_w * cs_w * cax_sq
+        cf_sq = 0.5d0 * (cs_w * cs_w + va_sq + sqrt(max(discrim, 0.0d0)))
+
+        wind_sonic_mach = safe_divide_or_inf(speed_rel, cs_w)
+        wind_alfven_mach = safe_divide_or_inf(speed_rel, va)
+        wind_fast_mach = safe_divide_or_inf(speed_rel, sqrt(max(cf_sq, 0.0d0)))
+        wind_beta = safe_divide_or_inf(2.0d0 * wind_ambient_pth, b2)
+        wind_ram_pressure = wind_ambient_rho * speed_rel * speed_rel
+        wind_cloud_crushing_time = safe_divide_or_inf(sqrt(max(wind_density_contrast, 0.0d0)) * wind_cloud_radius, speed_rel)
+        wind_cells_per_radius = safe_divide_or_inf(wind_cloud_radius, domain_length / dble(N))
+        wind_final_time = tEnd
+        wind_case_metadata_active = .true.
+    end subroutine finalize_wind_case_metadata
+
+
+    subroutine configure_fractional_wind_case(case_name_in, domain_min_in, domain_max_in, &
+                                              rho_in, pth_in, vx_in, vy_in, bx_in, by_in, chi_in, &
+                                              x_frac_in, y_frac_in, radius_frac_in, width_frac_in, &
+                                              cloud_vx_in, cloud_vy_in, t_end_in)
+        character(len=*), intent(in) :: case_name_in
+        real(8), intent(in) :: domain_min_in, domain_max_in
+        real(8), intent(in) :: rho_in, pth_in, vx_in, vy_in, bx_in, by_in, chi_in
+        real(8), intent(in) :: x_frac_in, y_frac_in, radius_frac_in, width_frac_in
+        real(8), intent(in) :: cloud_vx_in, cloud_vy_in, t_end_in
+
+        call set_square_domain_and_runtime(domain_min_in, domain_max_in, t_end_in)
+
+        wind_case_name = trim(case_name_in)
+        wind_pressure_equilibrium = .true.
+        wind_density_contrast = chi_in
+        wind_ambient_rho = rho_in
+        wind_ambient_pth = pth_in
+        wind_ambient_vx = vx_in
+        wind_ambient_vy = vy_in
+        wind_ambient_bx = bx_in
+        wind_ambient_by = by_in
+        wind_cloud_center_x_local = x_frac_in * domain_length
+        wind_cloud_center_y_local = y_frac_in * domain_length
+        wind_cloud_center_x = domain_min + wind_cloud_center_x_local
+        wind_cloud_center_y = domain_min + wind_cloud_center_y_local
+        wind_cloud_radius = radius_frac_in * domain_length
+        wind_interface_width = width_frac_in * domain_length
+        wind_cloud_vx = cloud_vx_in
+        wind_cloud_vy = cloud_vy_in
+        call finalize_wind_case_metadata()
+    end subroutine configure_fractional_wind_case
+
+
+    subroutine configure_problem6_case_from_requested_name()
+        character(len=64) :: requested_case
+        real(8) :: cs_w, bmag
+
+        requested_case = trim(adjustl(lower_case(wind_case_argument)))
+        if (len_trim(requested_case) == 0) requested_case = "baseline"
+
+        cs_w = sqrt((5.0d0 / 3.0d0) * 1.0d0 / 1.0d0)
+
+        select case (trim(requested_case))
+            case ("baseline")
+                call configure_fractional_wind_case("baseline", 0.0d0, 1.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.65d0, 0.50d0, 0.10d0, 0.02d0, 0.0d0, 0.0d0, default_tEnd)
+
+            case ("baseline_shifted_origin_test")
+                call configure_fractional_wind_case("baseline_shifted_origin_test", -2.0d0, -1.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.65d0, 0.50d0, 0.10d0, 0.02d0, 0.0d0, 0.0d0, default_tEnd)
+
+            case ("large_baseline")
+                call configure_fractional_wind_case("large_baseline", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_subsonic")
+                call configure_fractional_wind_case("large_subsonic", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -0.5d0 * cs_w, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_supersonic")
+                call configure_fractional_wind_case("large_supersonic", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -2.0d0 * cs_w, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_low_chi")
+                call configure_fractional_wind_case("large_low_chi", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    2.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_high_chi")
+                call configure_fractional_wind_case("large_high_chi", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    32.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_strong_field")
+                bmag = sqrt(2.0d0 * 1.0d0 / 0.5d0)
+                call configure_fractional_wind_case("large_strong_field", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, bmag, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_weak_field")
+                bmag = sqrt(2.0d0 * 1.0d0 / 8.0d0)
+                call configure_fractional_wind_case("large_weak_field", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, bmag, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_static_control")
+                call configure_fractional_wind_case("large_static_control", -2.0d0, 2.0d0, 1.0d0, 1.0d0, 0.0d0, 0.0d0, 1.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_magnetic_parallel")
+                call configure_fractional_wind_case("large_magnetic_parallel", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, -1.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case ("large_hydrodynamic_control")
+                call configure_fractional_wind_case("large_hydrodynamic_control", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 0.0d0, 0.0d0, &
+                                                    8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
+
+            case default
+                print *, "ERROR: Unknown wind_case='", trim(wind_case_argument), "'"
+                print *, "Valid wind_case values: baseline, baseline_shifted_origin_test, large_baseline, large_subsonic, large_supersonic, large_low_chi, large_high_chi, large_strong_field, large_weak_field, large_static_control, large_magnetic_parallel, large_hydrodynamic_control"
+                stop
+        end select
+    end subroutine configure_problem6_case_from_requested_name
+
+
     subroutine initialize_variables()
         ! 
         ! Allocate all arrays in sim. All 1D are size N, all 2D are size NxN 
@@ -108,6 +360,7 @@ contains
 
         ! Allocate 1D coordinate arrays for mesh (cell centers and nodes)
         allocate(xlin(N))
+        allocate(xlin_node(N+1))
 
         ! Allocate 2D grid arrays for cell centers
         allocate(X(N,N), Y(N,N))
@@ -178,9 +431,10 @@ contains
         !
         ! Build the uniform square mesh used by the current solver.
         !
-        dx   = boxsize / dble(N)                ! cell width
-        vol  = dx*dx                            ! cell area
-        xlin = [( (i - 0.5d0), i = 1, N)] * dx ! cell centres
+        dx = domain_length / dble(N)                                      ! cell width
+        vol = dx * dx                                                     ! cell area
+        xlin = [(domain_min + (dble(i) - 0.5d0) * dx, i = 1, N)]         ! cell centres
+        xlin_node = [(domain_min + dble(i - 1) * dx, i = 1, N + 1)]      ! cell faces / boundaries
 
         X = spread(xlin, dim=2, ncopies=N)     ! x cell centre
         Y = spread(xlin, dim=1, ncopies=N)     ! y cell centre
@@ -227,18 +481,21 @@ contains
     !       output_path  : default './outputs/'
     !       h5_filename  : default 'primitive_snaps.h5'
     !
-        character(len=256) :: arg_str
-        integer :: nargs, istat
+        character(len=256) :: arg_str, key_name, value_str
+        integer :: nargs, istat, arg_idx, legacy_extra_count, eq_pos
 
+        call apply_default_runtime_configuration()
         nargs = command_argument_count()
 
         if (nargs < 3) then
-            print *, "ERROR: Usage: ./chimera <problem_type> <N> <seed> [output_path] [h5_filename]"
+            print *, "ERROR: Usage: ./chimera <problem_type> <N> <seed> [output_path] [h5_filename] [key=value ...]"
             print *, "  problem_type : 1=Orszag-Tang 2=KH 3=Field-Loop 4=Rotor 5=MC 6=Wind-Tunnel"
             print *, "  N            : grid size (integer >= 4)"
             print *, "  seed         : random seed (integer)"
             print *, "  output_path  : optional (default: './outputs/')"
             print *, "  h5_filename  : optional (default: 'primitive_snaps.h5')"
+            print *, "  wind_case    : optional key=value selector for problem_type=6"
+            print *, "  target_M_s / target_beta : optional key=value overrides for problem_type=5"
             stop
         end if
 
@@ -281,25 +538,85 @@ contains
             h5_filename = "primitive_snaps.h5"
         end if
 
-        ! Arg 6: target_M_s (optional, GRF / problem 5 only).
-        ! Pass a negative value (e.g. -1) to keep the default random sampling.
         if (nargs >= 6) then
+            legacy_extra_count = nargs - 5
             call get_command_argument(6, arg_str)
-            read(arg_str, *, iostat=istat) target_M_s
-            if (istat /= 0) target_M_s = -1.0d0
-        else
-            target_M_s = -1.0d0
+
+            if (problem_type == 5 .and. index(trim(arg_str), "=") == 0) then
+                if (legacy_extra_count > 2) then
+                    print *, "ERROR: Legacy problem_type=5 positional overrides accept at most two extra numeric arguments"
+                    stop
+                end if
+
+                read(arg_str, *, iostat=istat) target_M_s
+                if (istat /= 0) then
+                    print *, "ERROR: Invalid legacy target_M_s override: '", trim(arg_str), "'"
+                    stop
+                end if
+
+                if (nargs >= 7) then
+                    call get_command_argument(7, arg_str)
+                    read(arg_str, *, iostat=istat) target_beta
+                    if (istat /= 0) then
+                        print *, "ERROR: Invalid legacy target_beta override: '", trim(arg_str), "'"
+                        stop
+                    end if
+                end if
+            else
+                do arg_idx = 6, nargs
+                    call get_command_argument(arg_idx, arg_str)
+                    arg_str = trim(adjustl(arg_str))
+                    eq_pos = index(arg_str, "=")
+                    if (eq_pos <= 1 .or. eq_pos >= len_trim(arg_str)) then
+                        print *, "ERROR: Optional argument '", trim(arg_str), "' must use key=value syntax"
+                        stop
+                    end if
+
+                    key_name = lower_case(trim(adjustl(arg_str(1:eq_pos-1))))
+                    value_str = trim(adjustl(arg_str(eq_pos+1:len_trim(arg_str))))
+
+                    select case (trim(key_name))
+                        case ("wind_case")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_case is only valid for problem_type=6"
+                                stop
+                            end if
+                            wind_case_argument = ""
+                            wind_case_argument(1:min(len(wind_case_argument), len_trim(value_str))) = &
+                                value_str(1:min(len(wind_case_argument), len_trim(value_str)))
+                            wind_case_argument_is_explicit = .true.
+
+                        case ("target_m_s")
+                            if (problem_type /= 5) then
+                                print *, "ERROR: target_M_s is only valid for problem_type=5"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) target_M_s
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid target_M_s value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case ("target_beta")
+                            if (problem_type /= 5) then
+                                print *, "ERROR: target_beta is only valid for problem_type=5"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) target_beta
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid target_beta value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case default
+                            print *, "ERROR: Unknown optional argument key: '", trim(key_name), "'"
+                            stop
+                    end select
+                end do
+            end if
         end if
 
-        ! Arg 7: target_beta (optional, GRF / problem 5 only).
-        ! Pass a negative value (e.g. -1) to keep the default random sampling.
-        if (nargs >= 7) then
-            call get_command_argument(7, arg_str)
-            read(arg_str, *, iostat=istat) target_beta
-            if (istat /= 0) target_beta = -1.0d0
-        else
-            target_beta = -1.0d0
-        end if
+        if (problem_type == 6) call configure_problem6_case_from_requested_name()
 
     end subroutine get_user_options
 
@@ -332,6 +649,7 @@ contains
 
             case(6)
                 gamma = 5.0d0/3.0d0
+                if (.not. wind_case_metadata_active) call configure_problem6_case_from_requested_name()
                 call setup_ram_pressure_wind_tunnel()
             
             case default
@@ -509,51 +827,42 @@ contains
     !----------------------------------------
     subroutine setup_ram_pressure_wind_tunnel()
         integer :: ix, iy
-        real(8), parameter :: rho_w = 1.0d0
-        real(8), parameter :: p_th_w = 1.0d0
-        real(8), parameter :: vx_w = -1.5d0
-        real(8), parameter :: vy_w = 0.0d0
-        real(8), parameter :: Bx_w = 1.0d0
-        real(8), parameter :: By_w = 0.0d0
-        real(8), parameter :: rho_contrast = 8.0d0
-        real(8), parameter :: cloud_radius = 0.10d0 * boxsize
-        real(8), parameter :: cloud_width = 0.02d0 * boxsize
-        real(8), parameter :: cloud_x0 = 0.65d0 * boxsize
-        real(8), parameter :: cloud_y0 = 0.50d0 * boxsize
         real(8) :: P_tot_w, r, blend
-        real(8) :: rho_cloud, cs_w
+        real(8) :: rho_cloud
+        real(8) :: x_local, y_local
 
         BC_xlo = BC_OUTFLOW;  BC_xhi = BC_INFLOW
         BC_ylo = BC_PERIODIC; BC_yhi = BC_PERIODIC
 
-        P_tot_w = p_th_w + 0.5d0 * (Bx_w*Bx_w + By_w*By_w)
-        rho_cloud = rho_contrast * rho_w
+        P_tot_w = wind_ambient_pth + 0.5d0 * (wind_ambient_bx*wind_ambient_bx + wind_ambient_by*wind_ambient_by)
+        rho_cloud = wind_density_contrast * wind_ambient_rho
 
         do iy = 1, N
             do ix = 1, N
-                r = sqrt((X(ix, iy) - cloud_x0)**2 + (Y(ix, iy) - cloud_y0)**2)
-                blend = 0.5d0 * (1.0d0 - tanh((r - cloud_radius) / cloud_width))
+                x_local = (dble(ix) - 0.5d0) * dx
+                y_local = (dble(iy) - 0.5d0) * dx
+                r = sqrt((x_local - wind_cloud_center_x_local)**2 + (y_local - wind_cloud_center_y_local)**2)
+                blend = 0.5d0 * (1.0d0 - tanh((r - wind_cloud_radius) / wind_interface_width))
 
-                rho(ix, iy) = rho_w + blend * (rho_cloud - rho_w)
-                vx(ix, iy)  = vx_w * (1.0d0 - blend)
-                vy(ix, iy)  = vy_w
-                Bx(ix, iy)  = Bx_w
-                By(ix, iy)  = By_w
+                rho(ix, iy) = wind_ambient_rho + blend * (rho_cloud - wind_ambient_rho)
+                vx(ix, iy)  = wind_ambient_vx + blend * (wind_cloud_vx - wind_ambient_vx)
+                vy(ix, iy)  = wind_ambient_vy + blend * (wind_cloud_vy - wind_ambient_vy)
+                Bx(ix, iy)  = wind_ambient_bx
+                By(ix, iy)  = wind_ambient_by
                 P(ix, iy)   = P_tot_w
             end do
         end do
 
-        b_x = Bx_w
-        b_y = By_w
+        b_x = wind_ambient_bx
+        b_y = wind_ambient_by
         if (allocated(Bmag)) Bmag = sqrt(Bx**2 + By**2)
         if (allocated(Az))   Az   = 0.0d0
 
-        call set_uniform_prescribed_boundary_state(rho_w, vx_w, vy_w, P_tot_w, Bx_w, By_w)
+        call set_uniform_prescribed_boundary_state(wind_ambient_rho, wind_ambient_vx, wind_ambient_vy, P_tot_w, wind_ambient_bx, wind_ambient_by)
 
         gamma_actual = gamma
-        cs_w = sqrt(gamma * p_th_w / rho_w)
-        M_s_actual = abs(vx_w) / (cs_w + 1.0d-16)
-        beta_actual = 2.0d0 * p_th_w / (Bx_w*Bx_w + By_w*By_w + 1.0d-16)
+        M_s_actual = wind_sonic_mach
+        beta_actual = wind_beta
     end subroutine setup_ram_pressure_wind_tunnel
 
 

@@ -32,6 +32,7 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 - `Verified`: For a mixed cell with `rho = (1-S) * rho_w + S * rho_cloud`, the code interprets the components as `rho_cme = S * rho_cloud`, `rho_ambient = (1-S) * rho_w`, and `C_cme = rho_cme / rho`.
 - `Verified`: This construction gives `C_cme ~ 1` inside the dense cloud core, `C_cme ~ 0` in the ambient wind, and an interpretable mixed interface across the smoothed transition.
 - `Verified`: The ambient wind prescribed at the `xhi` inflow boundary uses `C_cme = 0`.
+- `Verified`: The tracer initializer now follows the physical square-domain metadata, so translated domains with identical relative cloud placement produce identical tracer arrays and only shifted coordinate metadata.
 - `Verified`: Problems without cloud/CME material leave the tracer disabled and keep `cme_fraction = 0`.
 
 ## Boundary Semantics
@@ -49,6 +50,7 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 ## HDF5 Schema
 - `Verified`: Tracer-enabled runs write snapshots under the permanent group name `cme_fraction`.
 - `Verified`: The tracer snapshot count, spatial shape, and time alignment match `rho`.
+- `Verified`: Modern outputs also write `domain_metadata/{domain_min, domain_max, domain_length, N, dx}` and, for `problem_type=6`, `wind_tunnel_metadata` describing the case geometry, ambient state, Mach numbers, beta, ram pressure, and cloud-crushing time.
 - `Verified`: The metadata group `cme_fraction_metadata` records `tracer_name`, `description`, `intended_range`, `evolved_conserved_quantity`, `ambient_inflow_fraction`, `enabled`, `preclip_min`, `preclip_max`, `postclip_min`, `postclip_max`, `mass_correction`, and the exact `t=0` `initial_tracer_mass`.
 - `Verified`: The group `cme_fraction_budget` records cumulative signed time histories `net_domain_mass_change`, `xlo_domain_mass_change`, `xhi_domain_mass_change`, `ylo_domain_mass_change`, and `yhi_domain_mass_change`, all aligned with `time/sim_time`.
 - `Verified`: Legacy or nontracer files may omit `cme_fraction`; the readers and structural tests are written to allow that.
@@ -56,13 +58,15 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 ## Permanent Tests And Analysis
 - `Verified`: `tests/fortran/test_tracer.f90` is the primary unit-test surface for flux consistency across `C0 in {0, 0.25, 1}` and all supported Riemann solvers, exact constant-fraction preservation, multi-resolution periodic advection errors (`N=32,64,128`), mixed-corner boundary semantics, open-boundary budget closure, clipping thresholds, and exact tracer passivity against a tracer-disabled wind-tunnel evolution.
 - `Verified`: `tests/physics/test_wind_tunnel.py::test_wind_tunnel_problem_runs_and_cloud_moves_left` is the permanent end-to-end tracer regression for `problem_type=6`; it checks positive initial tracer mass, initial centroid placement, leftward transport, symmetry-plane retention, tracer-free ambient inflow, independent boundary-budget closure, and field positivity/finiteness.
+- `Verified`: `tests/physics/test_wind_tunnel_cases.py` extends the permanent tracer surface to the named large-domain cases, the static control, the baseline-vs-shifted translation invariance check, and the short completion matrix.
 - `Verified`: `tests/structural/test_structural.py` now checks the tracer HDF5 schema, the aligned `cme_fraction_budget` histories, the presence of both cloud and tracer-free ambient material in the first saved tracer snapshot, and analysis-reader compatibility with files that do not contain `cme_fraction`.
-- `Verified`: `scripts/analyze_wind_tunnel.py` uses `cme_fraction` when available, consumes either `/usr/bin/time -p` timing or metadata timing when present, and falls back explicitly to the density proxy only for older files.
+- `Verified`: `scripts/analyze_wind_tunnel.py` uses `cme_fraction` when available, consumes either `/usr/bin/time -p` timing or metadata timing when present, reads the physical domain from metadata, and falls back explicitly to the density proxy only for older files.
 - `Verified`: `scripts/analyze_tracer_resolution.py` generates the fixed-time `N=64/128/256` tracer comparison CSV, plots, and summary under `outputs/passive_tracer_validation/resolution/`.
-- `Verified`: The post-change demo artifacts for this task live under `outputs/passive_tracer_demo/post_change/`, and the paired pre-change baseline lives under `outputs/passive_tracer_demo/pre_change/`.
+- `Verified`: `scripts/analyze_wind_tunnel_matrix.py` now computes fixed-time tracer metrics on physical coordinates, magnetic-vector diagnostics in tracer-rich regions (`cme_fraction >= 0.1` by default), and the independent tracer mass-budget closure for the named large-domain matrix.
 - `Verified`: The late-time wind-tunnel tracer centroid and width become remnant-only diagnostics once the remaining tracer mass drops below `10%` of the exact `t=0` tracer mass; the fixed-time resolution summary marks that state explicitly instead of treating those late centroids as cloud-trajectory proxies.
 
 ## Future CME And Probe Guidance
 - `Verified`: A future CME-transit problem should initialize `C_cme` from physically meaningful component densities exactly as the wind-tunnel problem does: derive `rho_cme` and `rho_ambient`, then set `C_cme = rho_cme / rho` and prescribe the intended inflow tracer fraction explicitly.
 - `Verified`: Future virtual probes should sample `cme_fraction` directly from the cell-centered tracer field written to HDF5, alongside `rho` and the other cell-centered fields.
 - `Verified`: If a probe needs cloud-origin mass density rather than fraction, it should derive `q_cme = rho * cme_fraction` from the sampled fields rather than reconstructing the old excess-density proxy.
+- `Verified`: This task did not add virtual probes or a multi-tracer extension; both remain future design questions.

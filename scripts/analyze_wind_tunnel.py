@@ -35,6 +35,82 @@ def read_text_scalar(dataset):
     return str(value).strip()
 
 
+def read_numeric_scalar(dataset):
+    return float(np.asarray(dataset).reshape(-1)[0])
+
+
+def read_metadata_group(group):
+    meta = {}
+    for key in group.keys():
+        dataset = group[key]
+        if dataset.dtype.kind in ("S", "U", "O"):
+            meta[key] = read_text_scalar(dataset)
+        else:
+            meta[key] = read_numeric_scalar(dataset)
+    return meta
+
+
+def infer_domain_metadata(shape):
+    ny, nx = shape
+    domain_min = 0.0
+    domain_max = 1.0
+    dx = (domain_max - domain_min) / float(nx)
+    return {
+        "domain_min": domain_min,
+        "domain_max": domain_max,
+        "domain_length": domain_max - domain_min,
+        "dx": dx,
+        "N": nx,
+        "source": "inferred_default",
+    }
+
+
+def normalize_domain_metadata(meta, shape):
+    fallback = infer_domain_metadata(shape)
+    if not meta:
+        return fallback
+
+    domain_min = float(meta.get("domain_min", fallback["domain_min"]))
+    domain_max = float(meta.get("domain_max", fallback["domain_max"]))
+    domain_length = float(meta.get("domain_length", domain_max - domain_min))
+    nx = shape[1]
+    dx = float(meta.get("dx", domain_length / max(nx, 1)))
+    n_value = int(round(float(meta.get("N", nx))))
+    return {
+        "domain_min": domain_min,
+        "domain_max": domain_max,
+        "domain_length": domain_length,
+        "dx": dx,
+        "N": n_value,
+        "source": "hdf5",
+    }
+
+
+def coordinate_vectors(domain, shape):
+    ny, nx = shape
+    dx = float(domain["dx"])
+    domain_min = float(domain["domain_min"])
+    x = domain_min + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+    y = domain_min + (np.arange(ny, dtype=np.float64) + 0.5) * dx
+    return x, y
+
+
+def coordinate_mesh(domain, shape):
+    x, y = coordinate_vectors(domain, shape)
+    X = np.broadcast_to(x[None, :], shape)
+    Y = np.broadcast_to(y[:, None], shape)
+    return X, Y
+
+
+def physical_extent(domain):
+    return (
+        float(domain["domain_min"]),
+        float(domain["domain_max"]),
+        float(domain["domain_min"]),
+        float(domain["domain_max"]),
+    )
+
+
 def read_run(h5_path):
     with h5py.File(h5_path, "r") as f:
         keys = snapshot_keys(f["rho"])
@@ -48,6 +124,8 @@ def read_run(h5_path):
         gamma = float(np.asarray(f["parameters/gamma"]).item())
         mach = float(np.asarray(f["parameters/M_s"]).item())
         beta = float(np.asarray(f["parameters/beta"]).item())
+        domain_meta = normalize_domain_metadata(read_metadata_group(f["domain_metadata"]) if "domain_metadata" in f else {}, rho[0].shape)
+        wind_meta = read_metadata_group(f["wind_tunnel_metadata"]) if "wind_tunnel_metadata" in f else {}
 
         tracer = None
         tracer_meta = {}
@@ -55,13 +133,7 @@ def read_run(h5_path):
         if "cme_fraction" in f:
             tracer = np.stack([np.array(f["cme_fraction"][k]) for k in snapshot_keys(f["cme_fraction"])])
         if "cme_fraction_metadata" in f:
-            meta_group = f["cme_fraction_metadata"]
-            for key in meta_group.keys():
-                dataset = meta_group[key]
-                if dataset.dtype.kind in ("S", "U", "O"):
-                    tracer_meta[key] = read_text_scalar(dataset)
-                else:
-                    tracer_meta[key] = float(np.asarray(dataset).reshape(-1)[0])
+            tracer_meta = read_metadata_group(f["cme_fraction_metadata"])
         if "cme_fraction_budget" in f:
             budget_group = f["cme_fraction_budget"]
             for key in budget_group.keys():
@@ -78,6 +150,8 @@ def read_run(h5_path):
         "gamma": gamma,
         "mach": mach,
         "beta": beta,
+        "domain": domain_meta,
+        "wind_meta": wind_meta,
         "cme_fraction": tracer,
         "tracer_meta": tracer_meta,
         "tracer_budget": tracer_budget,
@@ -146,14 +220,22 @@ def weighted_mean(field, weights):
     return float((field * weights).sum() / total)
 
 
-def density_proxy_metrics(rho, vx, vy, rho_ambient, cell_area):
+def align_divb_series_to_times(times, divb_series):
+    if not divb_series:
+        return [math.nan] * len(times)
+
+    divb_times = np.array([entry[0] for entry in divb_series], dtype=np.float64)
+    divb_values = np.array([entry[1] for entry in divb_series], dtype=np.float64)
+    aligned = []
+    for time in np.asarray(times, dtype=np.float64):
+        nearest = int(np.argmin(np.abs(divb_times - time)))
+        aligned.append(float(divb_values[nearest]))
+    return aligned
+
+
+def density_proxy_metrics(rho, vx, vy, rho_ambient, cell_area, X, Y):
     weights = np.maximum(rho - rho_ambient, 0.0)
     total_weight = float(weights.sum())
-    ny, nx = rho.shape
-    x = (np.arange(nx, dtype=np.float64) + 0.5) / nx
-    y = (np.arange(ny, dtype=np.float64) + 0.5) / ny
-    X = np.broadcast_to(x[None, :], rho.shape)
-    Y = np.broadcast_to(y[:, None], rho.shape)
 
     if total_weight <= 0.0:
         return {
@@ -179,15 +261,10 @@ def density_proxy_metrics(rho, vx, vy, rho_ambient, cell_area):
     }
 
 
-def tracer_metrics(rho, cme_fraction, vx, vy, cell_area):
+def tracer_metrics(rho, cme_fraction, vx, vy, cell_area, X, Y):
     q_cme = rho * cme_fraction
     weights = np.maximum(q_cme, 0.0)
     total_weight = float(weights.sum())
-    ny, nx = rho.shape
-    x = (np.arange(nx, dtype=np.float64) + 0.5) / nx
-    y = (np.arange(ny, dtype=np.float64) + 0.5) / ny
-    X = np.broadcast_to(x[None, :], rho.shape)
-    Y = np.broadcast_to(y[:, None], rho.shape)
 
     if total_weight <= 0.0:
         return {
@@ -228,15 +305,15 @@ def summarize_run(data, divb_series, ambient, strip_cells):
     gamma = data["gamma"]
     tracer = data["cme_fraction"]
     tracer_budget = data.get("tracer_budget", {})
+    domain = data["domain"]
 
     n_snap, ny, nx = rho.shape
-    dx = 1.0 / nx
+    dx = float(domain["dx"])
     cell_area = dx * dx
+    X, Y = coordinate_mesh(domain, rho[0].shape)
     strip = max(1, strip_cells)
 
-    divb_values = [math.nan] * n_snap
-    if len(divb_series) == n_snap:
-        divb_values = [val for _, val in divb_series]
+    divb_values = align_divb_series_to_times(times, divb_series)
 
     rows = []
     for idx in range(n_snap):
@@ -254,10 +331,13 @@ def summarize_run(data, divb_series, ambient, strip_cells):
 
         xlo = slice(0, strip)
         xhi = slice(nx - strip, nx)
-        proxy = density_proxy_metrics(rho_i, vx_i, vy_i, ambient["rho"], cell_area)
+        proxy = density_proxy_metrics(rho_i, vx_i, vy_i, ambient["rho"], cell_area, X, Y)
 
         row = {
             "time": float(times[idx]),
+            "domain_min": float(domain["domain_min"]),
+            "domain_max": float(domain["domain_max"]),
+            "dx": dx,
             "rho_min": float(rho_i.min()),
             "rho_max": float(rho_i.max()),
             "pth_min": float(pth_i.min()),
@@ -305,11 +385,12 @@ def summarize_run(data, divb_series, ambient, strip_cells):
             "tracer_budget_ylo": math.nan,
             "tracer_budget_yhi": math.nan,
             "tracer_budget_closure_error": math.nan,
+            "wind_case": data.get("wind_meta", {}).get("wind_case", ""),
         }
 
         if tracer is not None:
             tracer_i = tracer[idx]
-            material = tracer_metrics(rho_i, tracer_i, vx_i, vy_i, cell_area)
+            material = tracer_metrics(rho_i, tracer_i, vx_i, vy_i, cell_area, X, Y)
             row.update({
                 "tracer_available": 1,
                 "tracer_mass": material["mass"],
@@ -409,6 +490,7 @@ def plot_tracer_evolution(data, output_path):
     times = data["times"]
     rho = data["rho"]
     tracer = data["cme_fraction"]
+    extent = physical_extent(data["domain"])
     indices = closest_indices(times, [times[0], 0.25, 0.50, times[-1]])
 
     if tracer is None:
@@ -425,7 +507,7 @@ def plot_tracer_evolution(data, output_path):
     vmax = max(float(field.max()) for field in fields)
     im = None
     for ax, idx, field in zip(np.atleast_1d(axes), indices, fields):
-        im = ax.imshow(field, origin="lower", extent=(0, 1, 0, 1), aspect="equal", vmin=vmin, vmax=vmax, cmap="viridis")
+        im = ax.imshow(field, origin="lower", extent=extent, aspect="equal", vmin=vmin, vmax=vmax, cmap="viridis")
         ax.set_title(f"{title_prefix}, t={times[idx]:.2f}")
         ax.set_xlabel("x")
         ax.set_ylabel("y")
@@ -538,12 +620,19 @@ def compare_runs(reference, candidate):
 def summary_block(label, h5_path, rows, timing, meta):
     metrics = compute_summary_metrics(rows)
     times = [row["time"] for row in rows]
+    domain_min = rows[0].get("domain_min", math.nan)
+    domain_max = rows[0].get("domain_max", math.nan)
+    dx = rows[0].get("dx", math.nan)
+    wind_case = rows[0].get("wind_case", "")
     lines = [
         f"## {label}",
         f"- file: `{h5_path}`",
         f"- size_bytes: `{Path(h5_path).stat().st_size}`",
         f"- snapshots: `{len(rows)}`",
         f"- time_range: `{times[0]:.4f}` -> `{times[-1]:.4f}`",
+        f"- wind_case: `{wind_case}`" if wind_case else "- wind_case: `not recorded`",
+        f"- domain: `[{domain_min:.6f}, {domain_max:.6f}]`",
+        f"- dx: `{dx:.6e}`",
         f"- wall_time_s: `{timing['wall_time_s']:.2f}`" if math.isfinite(timing["wall_time_s"]) else f"- wall_time_s: `{timing['wall_time_status']}`",
         f"- wall_time_status: `{timing['wall_time_status']}`",
         f"- wall_time_source: `{timing['wall_time_source']}`",
@@ -665,14 +754,13 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    ambient = {
-        "rho": args.rho_ambient,
-        "pth": args.pth_ambient,
-        "vx": args.vx_ambient,
-        "bx": args.bx_ambient,
-    }
-
     main_data = read_run(args.h5)
+    ambient = {
+        "rho": float(main_data.get("wind_meta", {}).get("ambient_rho", args.rho_ambient)),
+        "pth": float(main_data.get("wind_meta", {}).get("ambient_thermal_pressure", args.pth_ambient)),
+        "vx": float(main_data.get("wind_meta", {}).get("ambient_vx", args.vx_ambient)),
+        "bx": float(main_data.get("wind_meta", {}).get("ambient_bx", args.bx_ambient)),
+    }
     _, main_divb, main_timing = parse_stdout_log(args.log)
     main_rows = summarize_run(main_data, main_divb, ambient, args.strip_cells)
 
