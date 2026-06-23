@@ -30,8 +30,8 @@ Required Python setup:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install pytest numpy h5py matplotlib
-.venv/bin/python -c "import pytest, numpy, h5py, matplotlib; print('Python dependencies OK')"
+.venv/bin/python -m pip install pytest numpy h5py matplotlib pandas scipy PyYAML
+.venv/bin/python -c "import pytest, numpy, h5py, matplotlib, pandas, scipy, yaml; print('Python dependencies OK')"
 ```
 
 Verified working build commands:
@@ -120,6 +120,13 @@ Required environment variables for this machine:
 - `Verified`: `python3 scripts/run_tests.py --validation`
 - `Verified`: `python3 scripts/run_tests.py --all`
 
+## CME Surrogate Entry Points
+- `Verified`: `scripts/generate_cme_surrogate_design.py` builds or refreshes `experiments/cme_surrogate_v1/{pilot_cases.csv,pilot_results.csv,manifest.csv,derived_parameters.csv}` from `design.yaml`, with the production manifest carrying a single compatibility cohort label `split=all`.
+- `Verified`: `scripts/run_cme_surrogate_ensemble.py` supports design-time estimation plus execution controls such as `--new-run`, `--resume`, `--status`, `--verify`, `--restart-incomplete`, `--restart-failed`, `--restart-corrupted`, and `--restart-stale`.
+- `Verified`: Completed ensemble run directories now include `field_evolution.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json` in addition to `fields.h5`, `probes.h5`, and `status.json`; `--verify` backfills those plot products for older completed runs when needed.
+- `Verified`: `scripts/consolidate_cme_surrogate_dataset.py` converts completed raw `probes.h5` files into one ML-ready dataset at `outputs/cme_surrogate_v1/dataset/dataset.h5`.
+- `Verified`: `scripts/summarize_cme_surrogate_dataset.py` writes `outputs/cme_surrogate_v1/experiment_summary.json`, which is the compact status view of the run index and consolidated dataset.
+
 ## What The Unified Runner Actually Does
 - `Verified`: Default mode runs structural, physics, and stress suites, but not validation.
 - `Verified`: Structural mode builds `make all tests`, runs the four Fortran executables, then runs pytest on `tests/structural/`.
@@ -133,9 +140,11 @@ Required environment variables for this machine:
 - `Verified`: `tests/fortran/test_bcs.f90` covers `src/mhd_bc.f90::fill_ghost_cells` for periodic, outflow, mixed periodic/outflow, and corner behavior.
 - `Verified`: `tests/fortran/test_tracer.f90` covers tracer flux consistency for `Rusanov`, `HLLE`, and `HLLD`, constant `C_cme` preservation under nonuniform `rho`, periodic tracer conservation/boundedness, prescribed inflow tracer states, outflow tracer loss, and SSP-RK3 tracer stage coefficients.
 - `Verified`: `tests/structural/test_structural.py` covers the HDF5 writer surface: field groups, snapshot counts and shapes, time ordering, parameter datasets, the thermal-pressure meaning of `/P`, and the tracer HDF5 schema for `problem_type=6`.
+- `Verified`: `tests/structural/test_cme_surrogate_framework.py` covers deterministic manifest generation for the single `split=all` cohort, probe layout, command construction, run-index status transitions for running/incomplete/failed cases, plot-artifact generation/backfill, restart selection, and consolidated-dataset shape checks.
 - `Verified`: `tests/physics/test_physics.py` covers periodic OT and field-loop mass conservation, OT and field-loop positivity, KH completion, and field-loop error reduction under refinement.
 - `Verified`: `tests/physics/test_rk3.py` covers SSP-RK3-specific behavior: bounded extrema/floor activation, OT energy-loss and early-time monotonicity bounds, and stage-coefficient mass conservation across OT, KH, and field-loop problems.
 - `Verified`: `tests/physics/test_wind_tunnel.py` covers tracer-enabled wind-tunnel material tracking, tracer-free ambient inflow, bounded `cme_fraction`, tracer centroid motion, and tracer-weighted velocity.
+- `Verified`: `tests/physics/test_cme_surrogate_case.py` covers the `cme_surrogate_v1` named case, probe-file creation, boundary metadata, probe coordinates, and central-probe tracer detection.
 - `Verified`: `tests/stress/test_stress.py` is the only automated coverage of `problem_type=5`, the GRF generator, sampled or overridden `target_M_s`/`target_beta`, and the stored `parameters/{gamma,M_s,beta}` diagnostics.
 - `Verified`: `tests/validation/test_validation.py` covers OT published bounds at `N=128`, OT self-convergence across `N=64/128/256`, conditional convergence toward `tests/validation/ot_reference.h5`, and the SHA-256 checksum guard on that reference artifact.
 
@@ -145,6 +154,7 @@ Required environment variables for this machine:
 - `Verified`: Alternate compile-time branches are only partly covered. `tests/fortran/test_tracer.f90` exercises the mass-flux consistency property through `Rusanov`, `HLLE`, and `HLLD`, but the automated end-to-end suite still builds only the default `Rusanov + MC + slope limiting + MOOD` configuration; `LIMITER_VAN_LEER`, `useSlopeLimiting=.false.`, and `fallback_2_MOOD=.false.` remain outside the normal regression surface.
 - `Verified`: Several core procedures are only integration-covered, not directly unit-tested: `apply_conserved_floors`, `average_face_to_cell_B`, `apply_slope_limiter`, `reconstruction`, `thermal_pressure_check`, `update_conserved`, `constrained_transport`, and HLLD’s fallback-to-HLL guard.
 - `Verified`: `scripts/run_mhd.py` and `scripts/run_mhd_MC.py` are not referenced by automated tests.
+- `Verified`: The CME-surrogate runner and consolidation scripts depend on `pandas`, `scipy`, and `PyYAML`, which are not part of the older minimal Python dependency set.
 
 ## Reference Data And Validation
 - `Verified`: `tests/validation/ot_reference.h5` is committed and checksum-guarded by `tests/validation/test_validation.py`.
@@ -168,3 +178,5 @@ Required environment variables for this machine:
 - `Verified`: A bounded first smoke run of `./chimera 1 32 0 ...` completed successfully with `OMP_NUM_THREADS=1`, wrote `100` snapshots to HDF5, and kept the reported average `|divB|` at about `1e-14`.
 - `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e .venv/bin/python scripts/run_tests.py --structural` passed, including all four Fortran executables and `11` structural pytest cases.
 - `Verified`: `FC=h5fc ... HDF5_LIBS='' MAKEFLAGS=-e OMP_NUM_THREADS=1 .venv/bin/python -m pytest -vv -s --basetemp=outputs/ot_validation_demo/pytest_convergence tests/validation/test_validation.py::TestOTConvergence::test_convergence` passed in `90.81` pytest seconds / `91.08` wall-clock seconds, with self-convergence rates `1.296646` for `rho` and `1.157795` for `P`, and monotonically decreasing Athena++ L2 errors from `N=64 -> 128 -> 256` for both fields.
+- `Verified`: On 2026-06-23, `make clean`, `make tests`, `make all`, the four direct Fortran unit executables, `scripts/run_tests.py --structural`, and `scripts/run_tests.py --physics` all passed with `FC=h5fc FFLAGS='-O3 -Wall -ffree-line-length-none -march=native -funroll-loops -fopenmp' HDF5_LIBS='' MAKEFLAGS=-e`.
+- `Verified`: On 2026-06-23, the CME-surrogate pilot selected `production_resolution=256`, the bounded smoke subset completed five cases in the single `split=all` cohort, the checked-in consolidation output shape was `(5, 768, 5, 5, 7)` for `signals`, and a fresh one-case `--new-run` smoke confirmed automatic generation of `field_evolution.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json`.

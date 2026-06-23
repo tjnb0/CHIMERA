@@ -13,6 +13,7 @@ module mhd_config
     integer :: N                       ! Number of points on square grid
     character(len=255) :: out_path     ! Output directory
     character(len=255) :: h5_filename  ! Output filename
+    character(len=64) :: probe_preset_argument = ""
     real(8), parameter :: default_tEnd = 1.0d0 ! Default simulation end time
     real(8) :: tEnd = default_tEnd            ! Runtime simulation end time
 

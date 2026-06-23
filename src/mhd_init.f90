@@ -62,6 +62,12 @@ module mhd_init
     real(8) :: wind_cloud_crushing_time = 0.0d0
     real(8) :: wind_cells_per_radius = 0.0d0
     real(8) :: wind_final_time = default_tEnd
+    real(8) :: cme_surrogate_u_sw = -1.0d0
+    real(8) :: cme_surrogate_delta_u = -1.0d0
+    real(8) :: cme_surrogate_chi = -1.0d0
+    real(8) :: cme_surrogate_beta = -1.0d0
+    real(8) :: cme_surrogate_impact_b = 0.0d0
+    logical :: cme_surrogate_impact_b_is_set = .false.
 
     ! Fluid and field variables (fluid, Bfield, potential, conserved vars, etc)
     real(8), allocatable :: rho(:,:)                 ! Cell-centered mass density 
@@ -157,6 +163,13 @@ contains
         Nsnap_max = int(tEnd / tOut) + 2
         target_M_s = -1.0d0
         target_beta = -1.0d0
+        probe_preset_argument = ""
+        cme_surrogate_u_sw = -1.0d0
+        cme_surrogate_delta_u = -1.0d0
+        cme_surrogate_chi = -1.0d0
+        cme_surrogate_beta = -1.0d0
+        cme_surrogate_impact_b = 0.0d0
+        cme_surrogate_impact_b_is_set = .false.
         call clear_wind_tunnel_metadata()
     end subroutine apply_default_runtime_configuration
 
@@ -285,6 +298,70 @@ contains
     end subroutine configure_fractional_wind_case
 
 
+    subroutine configure_cme_surrogate_case()
+        real(8), parameter :: rho_w = 1.0d0
+        real(8), parameter :: pth_w = 1.0d0
+        real(8), parameter :: x_cme0 = -2.0d0
+        real(8), parameter :: radius0 = 0.30d0
+        real(8), parameter :: interface_width0 = 0.06d0
+        real(8), parameter :: t_final0 = 6.0d0
+        real(8) :: u_sw, delta_u, chi, beta_w, impact_b, u_cme, bmag
+
+        u_sw = merge(cme_surrogate_u_sw, 0.6d0, cme_surrogate_u_sw > 0.0d0)
+        delta_u = merge(cme_surrogate_delta_u, 0.9d0, cme_surrogate_delta_u > 0.0d0)
+        chi = merge(cme_surrogate_chi, 12.0d0, cme_surrogate_chi > 0.0d0)
+        beta_w = merge(cme_surrogate_beta, 2.0d0, cme_surrogate_beta > 0.0d0)
+        impact_b = 0.0d0
+        if (cme_surrogate_impact_b_is_set) impact_b = cme_surrogate_impact_b
+
+        if (u_sw <= 0.0d0) then
+            print *, "ERROR: wind_u_sw must be positive for cme_surrogate_v1"
+            stop
+        end if
+        if (delta_u <= 0.0d0) then
+            print *, "ERROR: wind_delta_u must be positive for cme_surrogate_v1"
+            stop
+        end if
+        if (chi <= 1.0d0) then
+            print *, "ERROR: wind_chi must exceed 1.0 for cme_surrogate_v1"
+            stop
+        end if
+        if (beta_w <= 0.0d0) then
+            print *, "ERROR: wind_beta must be positive for cme_surrogate_v1"
+            stop
+        end if
+        if (impact_b < -0.5d0 .or. impact_b > 0.5d0) then
+            print *, "ERROR: wind_b must lie within [-0.5, 0.5] for cme_surrogate_v1"
+            stop
+        end if
+
+        u_cme = u_sw + delta_u
+        bmag = sqrt(2.0d0 * pth_w / beta_w)
+
+        call set_square_domain_and_runtime(-3.0d0, 3.0d0, t_final0)
+
+        wind_case_name = "cme_surrogate_v1"
+        wind_pressure_equilibrium = .true.
+        wind_density_contrast = chi
+        wind_ambient_rho = rho_w
+        wind_ambient_pth = pth_w
+        wind_ambient_vx = u_sw
+        wind_ambient_vy = 0.0d0
+        wind_ambient_bx = bmag
+        wind_ambient_by = 0.0d0
+        wind_cloud_center_x = x_cme0
+        wind_cloud_center_y = impact_b * radius0
+        wind_cloud_center_x_local = wind_cloud_center_x - domain_min
+        wind_cloud_center_y_local = wind_cloud_center_y - domain_min
+        wind_cloud_radius = radius0
+        wind_interface_width = interface_width0
+        wind_cloud_vx = u_cme
+        wind_cloud_vy = 0.0d0
+
+        call finalize_wind_case_metadata()
+    end subroutine configure_cme_surrogate_case
+
+
     subroutine configure_problem6_case_from_requested_name()
         character(len=64) :: requested_case
         real(8) :: cs_w, bmag
@@ -345,9 +422,12 @@ contains
                 call configure_fractional_wind_case("large_hydrodynamic_control", -2.0d0, 2.0d0, 1.0d0, 1.0d0, -1.5d0, 0.0d0, 0.0d0, 0.0d0, &
                                                     8.0d0, 0.75d0, 0.50d0, 0.05d0, 0.01d0, 0.0d0, 0.0d0, 2.0d0)
 
+            case ("cme_surrogate_v1")
+                call configure_cme_surrogate_case()
+
             case default
                 print *, "ERROR: Unknown wind_case='", trim(wind_case_argument), "'"
-                print *, "Valid wind_case values: baseline, baseline_shifted_origin_test, large_baseline, large_subsonic, large_supersonic, large_low_chi, large_high_chi, large_strong_field, large_weak_field, large_static_control, large_magnetic_parallel, large_hydrodynamic_control"
+                print *, "Valid wind_case values: baseline, baseline_shifted_origin_test, large_baseline, large_subsonic, large_supersonic, large_low_chi, large_high_chi, large_strong_field, large_weak_field, large_static_control, large_magnetic_parallel, large_hydrodynamic_control, cme_surrogate_v1"
                 stop
         end select
     end subroutine configure_problem6_case_from_requested_name
@@ -495,6 +575,8 @@ contains
             print *, "  output_path  : optional (default: './outputs/')"
             print *, "  h5_filename  : optional (default: 'primitive_snaps.h5')"
             print *, "  wind_case    : optional key=value selector for problem_type=6"
+            print *, "  probe_preset : optional key=value selector for native-timestep virtual probes"
+            print *, "  wind_u_sw / wind_delta_u / wind_chi / wind_beta / wind_b : optional cme_surrogate_v1 overrides"
             print *, "  target_M_s / target_beta : optional key=value overrides for problem_type=5"
             stop
         end if
@@ -585,6 +667,67 @@ contains
                             wind_case_argument(1:min(len(wind_case_argument), len_trim(value_str))) = &
                                 value_str(1:min(len(wind_case_argument), len_trim(value_str)))
                             wind_case_argument_is_explicit = .true.
+
+                        case ("probe_preset")
+                            probe_preset_argument = ""
+                            probe_preset_argument(1:min(len(probe_preset_argument), len_trim(value_str))) = &
+                                value_str(1:min(len(probe_preset_argument), len_trim(value_str)))
+
+                        case ("wind_u_sw")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_u_sw is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_u_sw
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_u_sw value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case ("wind_delta_u")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_delta_u is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_delta_u
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_delta_u value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case ("wind_chi")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_chi is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_chi
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_chi value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case ("wind_beta")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_beta is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_beta
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_beta value: '", trim(value_str), "'"
+                                stop
+                            end if
+
+                        case ("wind_b")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_b is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_impact_b
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_b value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_impact_b_is_set = .true.
 
                         case ("target_m_s")
                             if (problem_type /= 5) then
@@ -831,7 +974,11 @@ contains
         real(8) :: rho_cloud
         real(8) :: x_local, y_local
 
-        BC_xlo = BC_OUTFLOW;  BC_xhi = BC_INFLOW
+        if (trim(wind_case_name) == "cme_surrogate_v1") then
+            BC_xlo = BC_INFLOW;  BC_xhi = BC_OUTFLOW
+        else
+            BC_xlo = BC_OUTFLOW; BC_xhi = BC_INFLOW
+        end if
         BC_ylo = BC_PERIODIC; BC_yhi = BC_PERIODIC
 
         P_tot_w = wind_ambient_pth + 0.5d0 * (wind_ambient_bx*wind_ambient_bx + wind_ambient_by*wind_ambient_by)

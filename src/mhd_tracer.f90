@@ -1,6 +1,7 @@
 module mhd_tracer
     use mhd_config
-    use mhd_init, only: N, Nsnap_max, dx, vol, problem_type, rho, Mass, vx, vy
+    use mhd_init, only: N, Nsnap_max, dx, vol, problem_type, rho, Mass, vx, vy, &
+                        wind_density_contrast, wind_ambient_rho
     use mhd_bc, only: fill_ghost_cells
     use mhd_derivatives, only: compute_gradients, apply_slope_limiter, reconstruction
     use mhd_flux, only: update_conserved
@@ -162,8 +163,6 @@ contains
 
 
     subroutine initialize_problem_tracer()
-        real(8), parameter :: rho_w = 1.0d0
-        real(8), parameter :: rho_contrast = 8.0d0
         real(8) :: rho_cloud
         real(8) :: blend(N, N), rho_cme_local(N, N)
 
@@ -179,9 +178,13 @@ contains
         select case (problem_type)
         case (6)
             tracer_enabled = .true.
-            rho_cloud = rho_contrast * rho_w
-            blend = (rho - rho_w) / (rho_cloud - rho_w)
-            blend = min(1.0d0, max(0.0d0, blend))
+            rho_cloud = wind_density_contrast * wind_ambient_rho
+            if (abs(rho_cloud - wind_ambient_rho) > 1.0d-14) then
+                blend = (rho - wind_ambient_rho) / (rho_cloud - wind_ambient_rho)
+                blend = min(1.0d0, max(0.0d0, blend))
+            else
+                blend = 0.0d0
+            end if
             rho_cme_local = blend * rho_cloud
             where (rho > rho_floor)
                 cme_fraction = rho_cme_local / rho
@@ -284,7 +287,7 @@ contains
 
         if (.not. tracer_enabled) return
 
-        if (bc_xlo /= BC_PERIODIC) then
+        if (bc_xlo == BC_OUTFLOW) then
             xlo_change = dt_stage * dx * sum(rho(1, 1:N) * cme_fraction(1, 1:N) * vx(1, 1:N))
         end if
 
@@ -292,7 +295,7 @@ contains
             xhi_change = -dt_stage * dx * sum(flux_Q_cme_X(N, 1:N))
         end if
 
-        if (bc_ylo /= BC_PERIODIC) then
+        if (bc_ylo == BC_OUTFLOW) then
             ylo_change = dt_stage * dx * sum(rho(1:N, 1) * cme_fraction(1:N, 1) * vy(1:N, 1))
         end if
 
@@ -330,11 +333,11 @@ contains
 
         if (.not. tracer_enabled) return
 
-        if (bc_xlo /= BC_PERIODIC) then
+        if (bc_xlo == BC_OUTFLOW) then
             Q_cme(1, 1:N) = Q_cme(1, 1:N) + dt_stage * dx * rho(1, 1:N) * cme_fraction(1, 1:N) * vx(1, 1:N)
         end if
 
-        if (bc_ylo /= BC_PERIODIC) then
+        if (bc_ylo == BC_OUTFLOW) then
             Q_cme(1:N, 1) = Q_cme(1:N, 1) + dt_stage * dx * rho(1:N, 1) * cme_fraction(1:N, 1) * vy(1:N, 1)
         end if
 

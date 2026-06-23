@@ -7,6 +7,7 @@ module mhd_driver
     use mhd_flux
     use mhd_bc
     use mhd_tracer
+    use mhd_probes
 
     implicit none
     private
@@ -41,6 +42,12 @@ contains
         t              = 0.0d0
         outputCount    = 1
         timeStampCount = 1
+
+        if (probes_enabled) then
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call get_primitive(Mass, Momx, Momy, Energy, Bx, By, gamma, vol, N, N, rho, vx, vy, P)
+            call record_probe_sample(t, rho, P - 0.5d0 * (Bx*Bx + By*By), vx, vy, Bx, By)
+        end if
 
         do while (t < t_goal)
 
@@ -144,13 +151,16 @@ contains
 
             t = t + dt
 
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call get_primitive(Mass, Momx, Momy, Energy, Bx, By, gamma, vol, N, N, rho, vx, vy, P)
+
+            if (probes_enabled) then
+                call record_probe_sample(t, rho, P - 0.5d0 * (Bx*Bx + By*By), vx, vy, Bx, By)
+            end if
+
             call compute_divB(b_x, b_y, dx, N, N, divB)
 
             if (t >= outputCount * tOut .or. t >= t_goal) then
-                call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
-                call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
-                                   gamma, vol, N, N, rho, vx, vy, P)
-
                 rho_all(outputCount, :, :) = rho
                 P_all(outputCount, :, :)   = P - 0.5d0*(Bx*Bx + By*By)
                 Bx_all(outputCount, :, :)  = Bx
@@ -182,7 +192,7 @@ contains
 
 
     subroutine apply_xlo_ylo_boundary_corrections()
-        if (bc_xlo /= BC_PERIODIC) then
+        if (bc_xlo == BC_OUTFLOW) then
             block
                 real(8) :: halfB2_1(N), en_1(N)
                 halfB2_1 = 0.5d0*(Bx(1,:)**2 + By(1,:)**2)
@@ -196,9 +206,37 @@ contains
                 Energy(1,:) = Energy(1,:) + dt*dx * ((en_1 + P(1,:))*vx(1,:) &
                               - Bx(1,:)*(Bx(1,:)*vx(1,:) + By(1,:)*vy(1,:)))
             end block
+        else if (bc_xlo == BC_FIXED .or. bc_xlo == BC_INFLOW) then
+            block
+                real(8) :: rho_L(1, N), rho_R(1, N), vx_L(1, N), vx_R(1, N), vy_L(1, N), vy_R(1, N)
+                real(8) :: P_L(1, N), P_R(1, N), Bx_L(1, N), Bx_R(1, N), By_L(1, N), By_R(1, N)
+                real(8) :: flux_mass(1, N), flux_momx(1, N), flux_momy(1, N), flux_energy(1, N), flux_by(1, N)
+
+                rho_L(1, :) = rho_ambient(1, :)
+                rho_R(1, :) = rho(1, :)
+                vx_L(1, :) = vx_ambient(1, :)
+                vx_R(1, :) = vx(1, :)
+                vy_L(1, :) = vy_ambient(1, :)
+                vy_R(1, :) = vy(1, :)
+                P_L(1, :) = P_ambient(1, :)
+                P_R(1, :) = P(1, :)
+                Bx_L(1, :) = Bx_ambient(1, :)
+                Bx_R(1, :) = Bx(1, :)
+                By_L(1, :) = By_ambient(1, :)
+                By_R(1, :) = By(1, :)
+
+                call compute_fluxes_with_solver(riemann_solver, rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R, &
+                                                Bx_L, Bx_R, By_L, By_R, gamma, 1, N, flux_mass, flux_momx, flux_momy, &
+                                                flux_energy, flux_by)
+
+                Mass(1, :) = Mass(1, :) + dt * dx * flux_mass(1, :)
+                Momx(1, :) = Momx(1, :) + dt * dx * flux_momx(1, :)
+                Momy(1, :) = Momy(1, :) + dt * dx * flux_momy(1, :)
+                Energy(1, :) = Energy(1, :) + dt * dx * flux_energy(1, :)
+            end block
         end if
 
-        if (bc_ylo /= BC_PERIODIC) then
+        if (bc_ylo == BC_OUTFLOW) then
             block
                 real(8) :: halfB2_1(N), en_1(N)
                 halfB2_1 = 0.5d0*(Bx(:,1)**2 + By(:,1)**2)
@@ -211,6 +249,34 @@ contains
                               - By(:,1)*Bx(:,1))
                 Energy(:,1) = Energy(:,1) + dt*dx * ((en_1 + P(:,1))*vy(:,1) &
                               - By(:,1)*(By(:,1)*vy(:,1) + Bx(:,1)*vx(:,1)))
+            end block
+        else if (bc_ylo == BC_FIXED .or. bc_ylo == BC_INFLOW) then
+            block
+                real(8) :: rho_L(N, 1), rho_R(N, 1), vx_L(N, 1), vx_R(N, 1), vy_L(N, 1), vy_R(N, 1)
+                real(8) :: P_L(N, 1), P_R(N, 1), Bx_L(N, 1), Bx_R(N, 1), By_L(N, 1), By_R(N, 1)
+                real(8) :: flux_mass(N, 1), flux_momy(N, 1), flux_momx(N, 1), flux_energy(N, 1), flux_bx(N, 1)
+
+                rho_L(:, 1) = rho_ambient(:, 1)
+                rho_R(:, 1) = rho(:, 1)
+                vx_L(:, 1) = vy_ambient(:, 1)
+                vx_R(:, 1) = vy(:, 1)
+                vy_L(:, 1) = vx_ambient(:, 1)
+                vy_R(:, 1) = vx(:, 1)
+                P_L(:, 1) = P_ambient(:, 1)
+                P_R(:, 1) = P(:, 1)
+                Bx_L(:, 1) = By_ambient(:, 1)
+                Bx_R(:, 1) = By(:, 1)
+                By_L(:, 1) = Bx_ambient(:, 1)
+                By_R(:, 1) = Bx(:, 1)
+
+                call compute_fluxes_with_solver(riemann_solver, rho_L, rho_R, vx_L, vx_R, vy_L, vy_R, P_L, P_R, &
+                                                Bx_L, Bx_R, By_L, By_R, gamma, N, 1, flux_mass, flux_momy, flux_momx, &
+                                                flux_energy, flux_bx)
+
+                Mass(:, 1) = Mass(:, 1) + dt * dx * flux_mass(:, 1)
+                Momy(:, 1) = Momy(:, 1) + dt * dx * flux_momy(:, 1)
+                Momx(:, 1) = Momx(:, 1) + dt * dx * flux_momx(:, 1)
+                Energy(:, 1) = Energy(:, 1) + dt * dx * flux_energy(:, 1)
             end block
         end if
     end subroutine apply_xlo_ylo_boundary_corrections

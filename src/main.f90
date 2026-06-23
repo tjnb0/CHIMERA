@@ -3,6 +3,7 @@ program main
     use mhd_init
     use mhd_change_states
     use mhd_driver
+    use mhd_probes
     use mhd_tracer
     use mhd_write_h5
 
@@ -32,6 +33,8 @@ program main
     ! Set initial conditions for desired problem
     call initialize_problem()
     call initialize_problem_tracer()
+    call configure_probe_preset_from_runtime()
+    call initialize_probe_storage()
 
     ! Ensure gamma is written to HDF5
     gamma_actual = gamma
@@ -107,6 +110,12 @@ program main
                                  tracer_pre_min_val=0.0d0, tracer_pre_max_val=0.0d0,          &
                                  tracer_post_min_val=0.0d0, tracer_post_max_val=0.0d0,        &
                                  tracer_mass_correction_val=0.0d0)
+    end if
+
+    if (probes_enabled .and. probe_sample_count > 0) then
+        call write_probe_hdf5(trim(out_path) // "probes.h5", probe_time(1:probe_sample_count), &
+                              probe_sensor_x, probe_sensor_y, probe_signals(1:probe_sample_count, :, :, :), &
+                              trim(probe_preset_name))
     end if
 
     if (allocated(cme_fraction_trim)) deallocate(cme_fraction_trim)

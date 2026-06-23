@@ -34,6 +34,7 @@ OBJS = \
 	$(OBJDIR)/mhd_flux.o          \
 	$(OBJDIR)/mhd_init.o          \
 	$(OBJDIR)/mhd_tracer.o        \
+	$(OBJDIR)/mhd_probes.o        \
 	$(OBJDIR)/mhd_driver.o        \
 	$(OBJDIR)/main.o
 
@@ -66,7 +67,7 @@ $(EXE)$(EXE_SUFFIX): $(OBJS)
 $(OBJDIR)/mhd_config.o: $(SRCDIR)/mhd_config.f90 | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
-$(OBJDIR)/mhd_write_h5.o: $(SRCDIR)/mhd_write_h5.f90 | $(OBJDIR)/ $(MODDIR)/
+$(OBJDIR)/mhd_write_h5.o: $(SRCDIR)/mhd_write_h5.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
 $(OBJDIR)/mhd_field_ops.o: $(SRCDIR)/mhd_field_ops.f90 $(OBJDIR)/mhd_config.o | $(OBJDIR)/ $(MODDIR)/
@@ -91,15 +92,20 @@ $(OBJDIR)/mhd_tracer.o: $(SRCDIR)/mhd_tracer.f90 $(OBJDIR)/mhd_config.o $(OBJDIR
                   $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
+$(OBJDIR)/mhd_probes.o: $(SRCDIR)/mhd_probes.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
+                  $(OBJDIR)/mhd_tracer.o | $(OBJDIR)/ $(MODDIR)/
+	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
+
 $(OBJDIR)/mhd_driver.o: $(SRCDIR)/mhd_driver.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
                   $(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
                   $(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o \
+                  $(OBJDIR)/mhd_probes.o \
                   $(OBJDIR)/mhd_bc.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
 $(OBJDIR)/main.o: $(SRCDIR)/main.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
                   $(OBJDIR)/mhd_change_states.o $(OBJDIR)/mhd_driver.o $(OBJDIR)/mhd_tracer.o \
-                  $(OBJDIR)/mhd_write_h5.o | $(OBJDIR)/ $(MODDIR)/
+                  $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_write_h5.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
 # -- Test rules --------------------------------------------------------------
@@ -121,20 +127,20 @@ $(TESTDIR)/test_field_ops: $(TESTDIR)/test_field_ops.f90 \
 $(TESTDIR)/test_bcs: $(TESTDIR)/test_bcs.f90 \
 				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
 				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
+				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
 		$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $< \
 				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
 				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_driver.o
+				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o
 
 $(TESTDIR)/test_tracer: $(TESTDIR)/test_tracer.f90 \
 				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
 				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
+				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
 		$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $< \
 				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
 				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_driver.o
+				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o
 
 $(TESTDIR)/:
 	@mkdir -p $@

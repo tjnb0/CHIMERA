@@ -14,7 +14,7 @@ module mhd_write_h5
                         wind_final_time, wind_cells_per_radius, BC_xlo, BC_xhi, BC_ylo, BC_yhi
     implicit none
     private
-    public write_prims_to_hdf5
+    public write_prims_to_hdf5, write_probe_hdf5
 
 contains
 
@@ -342,6 +342,51 @@ contains
     end subroutine write_prims_to_hdf5
 
 
+    subroutine write_probe_hdf5(filename, time_dat, sensor_x, sensor_y, signal_dat, preset_name)
+        character(len=*), intent(in) :: filename
+        real(kind=8), dimension(:), intent(in) :: time_dat
+        real(kind=8), dimension(:, :), intent(in) :: sensor_x, sensor_y
+        real(kind=8), dimension(:, :, :, :), intent(in) :: signal_dat
+        character(len=*), intent(in) :: preset_name
+
+        integer :: error, channel_index
+        integer(HID_T) :: file_id, group_id_time, group_id_signals, group_id_meta
+
+        call h5open_f(error)
+        call h5fcreate_f(filename, H5F_ACC_TRUNC_F, file_id, error)
+        if (error /= 0) then
+            print *, "Error opening probe file"
+            stop
+        end if
+
+        call h5gcreate_f(file_id, "time", group_id_time, error)
+        call h5gcreate_f(file_id, "signals", group_id_signals, error)
+        call h5gcreate_f(file_id, "metadata", group_id_meta, error)
+        if (error /= 0) then
+            print *, "Error creating probe groups"
+            stop
+        end if
+
+        call write_real_vector_dataset(group_id_time, "sim_time", time_dat)
+        call write_real_matrix_dataset(file_id, "sensor_x", sensor_x)
+        call write_real_matrix_dataset(file_id, "sensor_y", sensor_y)
+        do channel_index = 1, size(signal_dat, 4)
+            call write_real_cube_dataset(group_id_signals, trim(probe_channel_name(channel_index)), signal_dat(:, :, :, channel_index))
+        end do
+        call write_string_dataset(group_id_meta, "probe_preset", trim(preset_name))
+        call write_string_dataset(group_id_meta, "sampling_mode", "native_timestep")
+        call write_integer_scalar_dataset(group_id_meta, "sensor_count_x", size(sensor_x, 1))
+        call write_integer_scalar_dataset(group_id_meta, "sensor_count_y", size(sensor_x, 2))
+        call write_integer_scalar_dataset(group_id_meta, "channel_count", size(signal_dat, 4))
+
+        call h5gclose_f(group_id_time, error)
+        call h5gclose_f(group_id_signals, error)
+        call h5gclose_f(group_id_meta, error)
+        call h5fclose_f(file_id, error)
+        call h5close_f(error)
+    end subroutine write_probe_hdf5
+
+
     subroutine write_real_scalar_dataset(group_id, dataset_name, value)
         integer(HID_T), intent(in) :: group_id
         character(len=*), intent(in) :: dataset_name
@@ -376,6 +421,42 @@ contains
         call h5dclose_f(dset_id, error)
         call h5sclose_f(dspace_id, error)
     end subroutine write_real_vector_dataset
+
+
+    subroutine write_real_matrix_dataset(group_id, dataset_name, values)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        real(kind=8), dimension(:, :), intent(in) :: values
+
+        integer :: error
+        integer(HSIZE_T) :: matrix_dims(2)
+        integer(HID_T) :: dspace_id, dset_id
+
+        matrix_dims = [size(values, 1), size(values, 2)]
+        call h5screate_simple_f(2, matrix_dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, H5T_NATIVE_DOUBLE, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, values, matrix_dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+    end subroutine write_real_matrix_dataset
+
+
+    subroutine write_real_cube_dataset(group_id, dataset_name, values)
+        integer(HID_T), intent(in) :: group_id
+        character(len=*), intent(in) :: dataset_name
+        real(kind=8), dimension(:, :, :), intent(in) :: values
+
+        integer :: error
+        integer(HSIZE_T) :: cube_dims(3)
+        integer(HID_T) :: dspace_id, dset_id
+
+        cube_dims = [size(values, 1), size(values, 2), size(values, 3)]
+        call h5screate_simple_f(3, cube_dims, dspace_id, error)
+        call h5dcreate_f(group_id, dataset_name, H5T_NATIVE_DOUBLE, dspace_id, dset_id, error)
+        call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, values, cube_dims, error)
+        call h5dclose_f(dset_id, error)
+        call h5sclose_f(dspace_id, error)
+    end subroutine write_real_cube_dataset
 
 
     subroutine write_integer_scalar_dataset(group_id, dataset_name, value)
@@ -439,5 +520,30 @@ contains
         call h5sclose_f(dspace_id, error)
         call h5tclose_f(type_id, error)
     end subroutine write_string_dataset
+
+
+    pure function probe_channel_name(channel_index) result(name)
+        integer, intent(in) :: channel_index
+        character(len=16) :: name
+
+        select case (channel_index)
+            case (1)
+                name = "rho"
+            case (2)
+                name = "P"
+            case (3)
+                name = "Vx"
+            case (4)
+                name = "Vy"
+            case (5)
+                name = "Bx"
+            case (6)
+                name = "By"
+            case (7)
+                name = "cme_fraction"
+            case default
+                name = "unknown"
+        end select
+    end function probe_channel_name
 
 end module mhd_write_h5
