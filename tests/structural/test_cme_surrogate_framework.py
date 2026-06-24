@@ -1,10 +1,12 @@
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pandas as pd
+import pytest
 
 from scripts import cme_surrogate
 
@@ -92,6 +94,12 @@ def _write_fake_field_h5(path: Path) -> None:
         handle["cme_fraction_budget"].create_dataset("net_domain_mass_change", data=np.array([0.0, 0.5 * final_mass, final_mass]))
 
 
+def _manifest_row():
+    config = _config_with_resolution()
+    manifest, _ = cme_surrogate.build_manifest_tables(config)
+    return manifest.iloc[0].to_dict()
+
+
 def test_manifest_generation_is_deterministic_and_single_cohort():
     config = _config_with_resolution()
     manifest_a, derived_a = cme_surrogate.build_manifest_tables(config)
@@ -103,10 +111,27 @@ def test_manifest_generation_is_deterministic_and_single_cohort():
     assert len(manifest_a) == 1024
     assert manifest_a["split"].nunique() == 1
     assert manifest_a["split"].iloc[0] == cme_surrogate.COHORT_LABEL
-    assert manifest_a["chi"].between(6.0, 24.0).all()
+    assert manifest_a["chi"].between(2.0, 5.0).all()
     assert manifest_a["beta_w"].between(0.5, 8.0).all()
     assert np.allclose(manifest_a["U_cme"], manifest_a["U_sw"] + manifest_a["DeltaU"])
     assert derived_a["cells_per_radius"].nunique() == 1
+    assert derived_a["cells_per_radius"].iloc[0] == pytest.approx(7.2)
+
+
+def test_parameter_hash_changes_when_domain_changes():
+    config = _config_with_resolution()
+    manifest, _ = cme_surrogate.build_manifest_tables(config)
+    row = manifest.iloc[0].to_dict()
+
+    wider_domain_row = dict(row)
+    wider_domain_row["domain_min"] = -4.0
+    wider_domain_row["domain_max"] = 4.0
+
+    narrower_domain_row = dict(row)
+    narrower_domain_row["domain_min"] = -3.0
+    narrower_domain_row["domain_max"] = 3.0
+
+    assert cme_surrogate.parameter_hash(wider_domain_row) != cme_surrogate.parameter_hash(narrower_domain_row)
 
 
 def test_sensor_layout_and_command_generation(tmp_path):
@@ -125,6 +150,7 @@ def test_sensor_layout_and_command_generation(tmp_path):
     assert "probe_preset=cme_surrogate_v1" in command_text
     assert any(token.startswith("wind_u_sw=") for token in command)
     assert any(token.startswith("wind_beta=") for token in command)
+    assert any(token.startswith("wind_t_final=") for token in command)
 
 
 def test_stale_running_incomplete_and_failed_detection(tmp_path):
@@ -213,23 +239,337 @@ def test_restart_selection_logic():
             {"case_id": "a", "split": cme_surrogate.COHORT_LABEL, "status": "pending"},
             {"case_id": "b", "split": cme_surrogate.COHORT_LABEL, "status": "completed"},
             {"case_id": "c", "split": cme_surrogate.COHORT_LABEL, "status": "failed"},
-            {"case_id": "d", "split": cme_surrogate.COHORT_LABEL, "status": "incomplete"},
-            {"case_id": "e", "split": cme_surrogate.COHORT_LABEL, "status": "corrupted"},
-            {"case_id": "f", "split": cme_surrogate.COHORT_LABEL, "status": "stale"},
+            {"case_id": "d", "split": cme_surrogate.COHORT_LABEL, "status": "terminated"},
+            {"case_id": "e", "split": cme_surrogate.COHORT_LABEL, "status": "stalled"},
+            {"case_id": "f", "split": cme_surrogate.COHORT_LABEL, "status": "timeout"},
+            {"case_id": "g", "split": cme_surrogate.COHORT_LABEL, "status": "incomplete"},
+            {"case_id": "h", "split": cme_surrogate.COHORT_LABEL, "status": "corrupted"},
+            {"case_id": "i", "split": cme_surrogate.COHORT_LABEL, "status": "stale"},
         ]
     )
 
     resume = cme_surrogate.select_cases_for_execution(run_index, resume=True)
-    assert set(resume["case_id"]) == {"a", "c", "d", "e"}
+    assert set(resume["case_id"]) == {"a", "c", "d", "e", "f", "g", "h"}
 
     restart_failed = cme_surrogate.select_cases_for_execution(run_index, restart_failed=True)
     assert set(restart_failed["case_id"]) == {"c"}
 
+    restart_terminated = cme_surrogate.select_cases_for_execution(run_index, restart_terminated=True)
+    assert set(restart_terminated["case_id"]) == {"d"}
+
+    restart_stalled = cme_surrogate.select_cases_for_execution(run_index, restart_stalled=True)
+    assert set(restart_stalled["case_id"]) == {"e"}
+
+    restart_timeout = cme_surrogate.select_cases_for_execution(run_index, restart_timeout=True)
+    assert set(restart_timeout["case_id"]) == {"f"}
+
     restart_incomplete = cme_surrogate.select_cases_for_execution(run_index, restart_incomplete=True)
-    assert set(restart_incomplete["case_id"]) == {"d"}
+    assert set(restart_incomplete["case_id"]) == {"g"}
 
     restart_stale = cme_surrogate.select_cases_for_execution(run_index, restart_stale=True)
-    assert set(restart_stale["case_id"]) == {"f"}
+    assert set(restart_stale["case_id"]) == {"i"}
+
+
+def test_execute_case_worker_creates_and_updates_heartbeat(tmp_path, monkeypatch):
+    row = _manifest_row()
+    experiment_dir = tmp_path / "experiment"
+    fake_child = tmp_path / "fake_child.py"
+    heartbeat_payloads: list[dict[str, object]] = []
+    fake_child.write_text(
+        "\n".join(
+            [
+                "import time",
+                "print(' 10%:  t =  0.600  , avg(|divB|) =  1.0000E-03', flush=True)",
+                "time.sleep(0.15)",
+                "print(' 20%:  t =  1.200  , avg(|divB|) =  2.0000E-03', flush=True)",
+                "time.sleep(0.15)",
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(
+        cme_surrogate,
+        "build_chimera_command",
+        lambda repo_path, manifest_row, run_dir: [sys.executable, str(fake_child)],
+    )
+    original_write_heartbeat_file = cme_surrogate.write_heartbeat_file
+
+    def capture_heartbeat(path, payload):
+        heartbeat_payloads.append(dict(payload))
+        original_write_heartbeat_file(path, payload)
+
+    monkeypatch.setattr(cme_surrogate, "write_heartbeat_file", capture_heartbeat)
+
+    result = cme_surrogate.execute_case_worker(
+        REPO_ROOT,
+        experiment_dir,
+        row,
+        stale_after_hours=6.0,
+        monitor_options={
+            "heartbeat_interval_s": 0.1,
+            "hdf5_check_interval_s": 0.2,
+            "stall_timeout_s": 5.0,
+            "live_log": False,
+        },
+    )
+
+    paths = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])
+    heartbeat = json.loads(paths["heartbeat_file"].read_text())
+    assert paths["heartbeat_file"].exists()
+    assert heartbeat["case_id"] == row["case_id"]
+    assert heartbeat["command"].endswith(str(fake_child))
+    assert heartbeat["run_log_size_bytes"] > 0
+    assert heartbeat["elapsed_wall_time_s"] >= 0.2
+    assert heartbeat["inferred_latest_time"] == pytest.approx(1.2)
+    assert heartbeat["last_log_line"].startswith("20%:")
+    assert heartbeat["status"] == result["status"]
+    assert len(heartbeat_payloads) >= 2
+    assert any(payload["status"] == "running" for payload in heartbeat_payloads)
+    assert heartbeat_payloads[-1]["status"] == result["status"]
+
+
+def test_execute_case_worker_marks_stalled_case_and_updates_run_index(tmp_path, monkeypatch):
+    row = _manifest_row()
+    experiment_dir = tmp_path / "experiment"
+    fake_child = tmp_path / "fake_stall.py"
+    fake_child.write_text(
+        "\n".join(
+            [
+                "import time",
+                "print(' 10%:  t =  0.600  , avg(|divB|) =  1.0000E-03', flush=True)",
+                "time.sleep(1.2)",
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(
+        cme_surrogate,
+        "build_chimera_command",
+        lambda repo_path, manifest_row, run_dir: [sys.executable, str(fake_child)],
+    )
+
+    result = cme_surrogate.execute_case_worker(
+        REPO_ROOT,
+        experiment_dir,
+        row,
+        stale_after_hours=6.0,
+        monitor_options={
+            "heartbeat_interval_s": 0.1,
+            "hdf5_check_interval_s": 0.2,
+            "stall_timeout_s": 0.25,
+            "live_log": False,
+        },
+    )
+
+    paths = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])
+    heartbeat = json.loads(paths["heartbeat_file"].read_text())
+    status_payload = json.loads(paths["status_file"].read_text())
+    run_index = pd.read_csv(experiment_dir / "run_index.csv")
+
+    assert result["status"] == "stalled"
+    assert heartbeat["status"] == "stalled"
+    assert status_payload["status"] == "stalled"
+    assert "no_progress_for" in status_payload["failure_reason"]
+    assert run_index.loc[run_index["case_id"] == row["case_id"], "status"].iloc[0] == "stalled"
+
+
+def test_progress_signature_detects_unchanged_state_as_stalled():
+    started_at = "2026-06-23T21:22:13Z"
+    base = cme_surrogate.build_heartbeat_payload(
+        case_id="case_000012",
+        pid=123,
+        started_at=started_at,
+        command="chimera ...",
+        log_file=Path("run.log"),
+        field_h5=Path("fields.h5"),
+        probe_h5=Path("probes.h5"),
+        final_time_target=6.0,
+        status="running",
+        elapsed_wall_time_s=600.0,
+        last_heartbeat_at="2026-06-23T21:32:13Z",
+        run_log_size_bytes=1024,
+        last_log_line=" 10%:  t =  0.600  , avg(|divB|) =  1.0000E-03",
+        inferred_latest_time=0.6,
+        inferred_n_field_snapshots=0,
+        inferred_n_probe_samples=0,
+        field_h5_size_bytes=0,
+        probe_h5_size_bytes=0,
+        last_progress_at=started_at,
+    )
+    signature, last_progress_at, changed = cme_surrogate.advance_progress_state(None, started_at, base, started_at)
+    assert changed is True
+
+    unchanged = dict(base)
+    unchanged["last_heartbeat_at"] = "2026-06-23T21:47:14Z"
+    signature_2, last_progress_at_2, changed_2 = cme_surrogate.advance_progress_state(
+        signature,
+        last_progress_at,
+        unchanged,
+        unchanged["last_heartbeat_at"],
+    )
+    assert signature_2 == signature
+    assert changed_2 is False
+    assert last_progress_at_2 == started_at
+
+    stalled = dict(unchanged)
+    stalled["last_progress_at"] = started_at
+    progress_state = cme_surrogate._heartbeat_progress_state(  # type: ignore[attr-defined]
+        stalled,
+        stall_timeout_s=900.0,
+        now=pd.Timestamp("2026-06-23T21:47:14Z").to_pydatetime(),
+    )
+    assert progress_state == "stalled"
+
+
+def test_progress_signature_updates_when_hdf5_size_changes():
+    base = {
+        "run_log_size_bytes": 1024,
+        "field_h5_size_bytes": 0,
+        "probe_h5_size_bytes": 0,
+        "inferred_latest_time": 0.6,
+        "inferred_n_field_snapshots": 0,
+        "inferred_n_probe_samples": 0,
+    }
+    signature, last_progress_at, changed = cme_surrogate.advance_progress_state(None, "2026-06-23T21:22:13Z", base, "2026-06-23T21:22:13Z")
+    assert changed is True
+
+    updated = dict(base)
+    updated["field_h5_size_bytes"] = 2048
+    signature_2, last_progress_at_2, changed_2 = cme_surrogate.advance_progress_state(
+        signature,
+        last_progress_at,
+        updated,
+        "2026-06-23T21:25:00Z",
+    )
+    assert changed_2 is True
+    assert signature_2 != signature
+    assert last_progress_at_2 == "2026-06-23T21:25:00Z"
+
+
+def test_progress_signature_updates_when_latest_time_changes():
+    base = {
+        "run_log_size_bytes": 1024,
+        "field_h5_size_bytes": 0,
+        "probe_h5_size_bytes": 0,
+        "inferred_latest_time": 0.6,
+        "inferred_n_field_snapshots": 0,
+        "inferred_n_probe_samples": 0,
+    }
+    signature, last_progress_at, changed = cme_surrogate.advance_progress_state(None, "2026-06-23T21:22:13Z", base, "2026-06-23T21:22:13Z")
+    assert changed is True
+
+    updated = dict(base)
+    updated["inferred_latest_time"] = 1.2
+    signature_2, last_progress_at_2, changed_2 = cme_surrogate.advance_progress_state(
+        signature,
+        last_progress_at,
+        updated,
+        "2026-06-23T21:23:00Z",
+    )
+    assert changed_2 is True
+    assert signature_2 != signature
+    assert last_progress_at_2 == "2026-06-23T21:23:00Z"
+
+
+def test_infer_partial_hdf5_progress_reads_sizes_and_latest_time(tmp_path):
+    field_h5 = tmp_path / "fields.h5"
+    probe_h5 = tmp_path / "probes.h5"
+    _write_fake_field_h5(field_h5)
+    _write_fake_probe_h5(probe_h5, offset=0.0)
+
+    summary = cme_surrogate.infer_partial_hdf5_progress(field_h5, probe_h5)
+    assert summary["field_h5_size_bytes"] > 0
+    assert summary["probe_h5_size_bytes"] > 0
+    assert summary["inferred_n_field_snapshots"] == 3
+    assert summary["inferred_n_probe_samples"] == 3
+    assert summary["inferred_latest_time"] == pytest.approx(6.0)
+
+
+def test_update_run_index_record_persists_stalled_status(tmp_path):
+    row = _manifest_row()
+    experiment_dir = tmp_path / "experiment"
+    initial = pd.DataFrame([cme_surrogate.build_pending_record(row, experiment_dir)], columns=cme_surrogate.RUN_INDEX_COLUMNS)
+    cme_surrogate.write_dataframe_atomic(initial, experiment_dir / "run_index.csv")
+
+    record = cme_surrogate.build_pending_record(row, experiment_dir)
+    record.update(
+        {
+            "status": "stalled",
+            "started_at": "2026-06-23T21:22:13Z",
+            "finished_at": "2026-06-23T21:42:13Z",
+            "wall_time_s": 1200.0,
+            "failure_reason": "no_progress_for:900s",
+        }
+    )
+    cme_surrogate.update_run_index_record(experiment_dir, record)
+
+    run_index = pd.read_csv(experiment_dir / "run_index.csv")
+    stalled_row = run_index.loc[run_index["case_id"] == row["case_id"]].iloc[0]
+    assert stalled_row["status"] == "stalled"
+    assert stalled_row["failure_reason"] == "no_progress_for:900s"
+
+
+def test_inspect_running_command_outputs_heartbeat_summary(tmp_path):
+    row = _manifest_row()
+    manifest = pd.DataFrame([row])
+    manifest_path = tmp_path / "manifest.csv"
+    manifest.to_csv(manifest_path, index=False)
+
+    experiment_dir = tmp_path / "experiment"
+    record = cme_surrogate.build_pending_record(row, experiment_dir)
+    now = pd.Timestamp.now(tz="UTC")
+    started_at = (now - pd.Timedelta(seconds=620)).isoformat().replace("+00:00", "Z")
+    last_heartbeat_at = (now - pd.Timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    record.update({"status": "running", "started_at": started_at})
+    cme_surrogate.write_dataframe_atomic(pd.DataFrame([record], columns=cme_surrogate.RUN_INDEX_COLUMNS), experiment_dir / "run_index.csv")
+
+    paths = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])
+    paths["run_dir"].mkdir(parents=True, exist_ok=True)
+    heartbeat = cme_surrogate.build_heartbeat_payload(
+        case_id=row["case_id"],
+        pid=4321,
+        started_at=started_at,
+        command="chimera ...",
+        log_file=paths["log_file"],
+        field_h5=paths["field_h5"],
+        probe_h5=paths["probe_h5"],
+        final_time_target=6.0,
+        status="running",
+        elapsed_wall_time_s=620.0,
+        last_heartbeat_at=last_heartbeat_at,
+        run_log_size_bytes=1200,
+        last_log_line=" 20%:  t =  1.200  , avg(|divB|) =  2.0000E-03",
+        inferred_latest_time=1.2,
+        inferred_n_field_snapshots=0,
+        inferred_n_probe_samples=0,
+        field_h5_size_bytes=0,
+        probe_h5_size_bytes=0,
+        last_progress_at=last_heartbeat_at,
+    )
+    cme_surrogate.write_heartbeat_file(paths["heartbeat_file"], heartbeat)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run_cme_surrogate_ensemble.py"),
+            "--manifest",
+            str(manifest_path),
+            "--experiment",
+            str(experiment_dir),
+            "--inspect-running",
+            "--stall-timeout",
+            "900",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert row["case_id"] in result.stdout
+    assert "pid=4321" in result.stdout
+    assert "progress=active" in result.stdout
+    assert "latest_t=1.20/6.00" in result.stdout
 
 
 def test_generate_case_visualizations_writes_expected_artifacts(tmp_path):

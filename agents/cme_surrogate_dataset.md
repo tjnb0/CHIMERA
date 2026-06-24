@@ -9,7 +9,7 @@ This document records the first-version CME-surrogate dataset workflow that was 
 - `Verified`: The production-sized manifest contains `1024` cases, but the verified acceptance run in this workspace remained a bounded smoke subset with `5` completed cases.
 
 ## Physical Contract
-- `Verified`: Domain: `x,y in [-3, 3]`.
+- `Verified`: Domain: `x,y in [-4, 4]`.
 - `Verified`: Boundary conditions: `xlo=inflow`, `xhi=outflow`, `ylo=periodic`, `yhi=periodic`.
 - `Verified`: Ambient wind points in `+x` with `rho_w=1`, `p_w=1`, `Vy_w=0`, `By_w=0`.
 - `Verified`: The magnetic field is uniform and aligned with `+x`, with `Bx_w = sqrt(2 / beta_w)` in the code's normalization.
@@ -21,7 +21,7 @@ This document records the first-version CME-surrogate dataset workflow that was 
 ## Design Parameters
 - `Verified`: `U_sw in [0.4, 0.8]`
 - `Verified`: `DeltaU in [0.6, 1.2]`
-- `Verified`: `chi in [6.0, 24.0]`
+- `Verified`: `chi in [2.0, 5.0]`
 - `Verified`: `beta_w in [0.5, 8.0]`
 - `Verified`: `impact_parameter_b in [-0.5, 0.5]`
 - `Verified`: Design sampling uses scrambled Sobol with seed `20260622`.
@@ -43,7 +43,7 @@ This document records the first-version CME-surrogate dataset workflow that was 
 ## Per-Run Visualization Artifacts
 - `Verified`: Every completed ensemble run now emits `field_evolution.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json` next to `fields.h5`, `probes.h5`, and `status.json`.
 - `Verified`: `field_evolution.png` samples four field snapshots and renders `rho` plus `cme_fraction`.
-- `Verified`: `probe_signals.png` shows the center sensor, array mean, and sensor-range envelope for all seven probe channels.
+- `Verified`: `probe_signals.png` shows the individual sensor traces for all seven probe channels instead of only plotting a mean/range envelope.
 - `Verified`: `probe_peak_maps.png` maps peak `rho`, peak `P`, peak `|B|`, and tracer fluence across the `5 x 5` sensor array.
 - `Verified`: `scripts/run_cme_surrogate_ensemble.py --verify` backfills these plot artifacts for already-completed runs if they are missing.
 
@@ -57,7 +57,7 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/generate_cme_surrogate_design.py --co
 Estimate production runtime from the pilot:
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --estimate-only --jobs 8
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --estimate-only --jobs 1
 ```
 
 Create a fresh pending run index and print commands without launching:
@@ -69,21 +69,28 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manif
 Run or resume selected cases:
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --resume --limit 4 --jobs 2
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --resume --case-id case_000018 --jobs 1
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --limit 4 --jobs 1 --live-log
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --case-id case_000018 --jobs 1 --live-log
 ```
 
-Rebuild status and verify outputs:
+Inspect active cases, rebuild status, and verify outputs:
 
 ```bash
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --inspect-running --stall-timeout 900
 OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --status
 OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --verify
 ```
 
-Rerun only incomplete work:
+Run one live-debug case:
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --restart-incomplete --case-id case_000000 --jobs 1
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --case-id case_000012 --jobs 1 --live-log --heartbeat-interval 30 --hdf5-check-interval 120 --stall-timeout 900 --resume
+```
+
+Rerun interrupted work after a manual kill or Ctrl+C:
+
+```bash
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --jobs 1 --live-log --heartbeat-interval 60 --hdf5-check-interval 300 --stall-timeout 1800
 ```
 
 Consolidate completed probe outputs into one dataset and summarize it:
@@ -96,11 +103,23 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 ## Run-Index Contract
 - `Verified`: `outputs/cme_surrogate_v1/run_index.csv` stores:
   `case_id`, `split`, `parameter_hash`, `status`, `completion_fraction`, `started_at`, `finished_at`, `wall_time_s`, `exit_code`, `run_dir`, `command_file`, `log_file`, `parameters_file`, `status_file`, `field_h5`, `probe_h5`, `final_time_target`, `final_time_reached`, `n_probe_samples`, `n_field_snapshots`, `min_rho`, `min_pressure`, `min_cme_fraction`, `max_cme_fraction`, `tracer_mass_closure_error`, `max_avg_abs_divB`, `central_probe_arrival_time`, `quality_pass`, `failure_reason`, `all_required_probe_channels`, `central_probe_detects_tracer`, `peak_central_density`, `peak_central_pressure`, `peak_central_dynamic_pressure`, `peak_central_bmag`, `central_tracer_fluence`.
-- `Verified`: Active `running` jobs now remain `running` during `--status` and `--verify` unless they exceed the stale timeout or report a nonzero exit code.
+- `Verified`: Status categories now include `pending`, `running`, `completed`, `failed`, `incomplete`, `corrupted`, `terminated`, `stalled`, `timeout`, and `stale`.
+- `Verified`: `--status` and `--verify` preserve `terminated`, `stalled`, and `timeout` outcomes so interrupted cases stay visible during recovery.
 - `Verified`: The run-local `status.json` file for completed cases now also records `plot_manifest` and a `plot_files` mapping, even though those plot paths are not part of `run_index.csv`.
 - `Verified`: The verified recovery drill removed one completed case's `probes.h5`, `--verify` downgraded it to `incomplete`, and `--restart-incomplete --case-id case_000000` restored it to `completed`.
 
+## Live Monitoring And Recovery
+- `Verified`: Each active case now writes `outputs/cme_surrogate_v1/runs/<case_id>/heartbeat.json` while CHIMERA is still running.
+- `Verified`: `heartbeat.json` records `case_id`, `pid`, `started_at`, `last_heartbeat_at`, `elapsed_wall_time_s`, `command`, `log_file`, `field_h5`, `probe_h5`, `field_h5_size_bytes`, `probe_h5_size_bytes`, `run_log_size_bytes`, `last_log_line`, `final_time_target`, `inferred_latest_time`, `inferred_n_field_snapshots`, `inferred_n_probe_samples`, `status`, `last_progress_at`, `progress_age_s`, and `progress_active`.
+- `Verified`: `--live-log` prints concise monitor lines such as `case_000012 elapsed=620s log=1.2MB field=80.0MB probes=4.0MB latest_t=1.84/6.00 snapshots=37 probe_samples=492 status=running`.
+- `Verified`: Stall detection is conservative: a case is only marked `stalled` when the log size, field size, probe size, inferred latest time, inferred field snapshot count, and inferred probe sample count all remain unchanged longer than `--stall-timeout`.
+- `Verified`: `--max-runtime` marks a case `timeout` only on wall-clock duration; it does not override active progress detection before that limit is reached.
+- `Verified`: `--inspect-running` does not launch new work. It reports PID, elapsed time, heartbeat age, latest inferred time, output sizes, last log line, and whether progress still appears active.
+- `Verified`: `--resume` skips valid `completed` cases, reruns `pending`, `failed`, `terminated`, `stalled`, `timeout`, `incomplete`, and `corrupted` cases, and leaves `stale` cases alone unless `--restart-stale` is requested explicitly.
+- `Verified`: On this laptop, safe production defaults are `--jobs 1` and at most `--jobs 2`. The runner warns when `--jobs` exceeds `4` or the detected physical-core count because CHIMERA can be CPU- and memory-heavy.
+
 ## Pilot And Smoke Results
+- Note: The configured CME-surrogate domain has since been expanded to `[-4,4]`, and the `chi` sweep has since been narrowed to `[2,5]` to avoid overly dense blobs. Regenerate design artifacts and rerun the pilot before trusting the checked-in pilot timing or production estimates for the next launch.
 - `Verified`: The pilot suite ran `12` cases: four named scenarios at resolutions `160`, `192`, and `256`.
 - `Verified`: `passes_pilot_criteria` counts by resolution were `160 -> 0/4`, `192 -> 0/4`, `256 -> 4/4`, so `production_resolution=256`.
 - `Verified`: Mean pilot wall times were approximately `25.30 s` at `160`, `44.80 s` at `192`, and `110.83 s` at `256`.

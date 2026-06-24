@@ -67,6 +67,7 @@ module mhd_init
     real(8) :: cme_surrogate_chi = -1.0d0
     real(8) :: cme_surrogate_beta = -1.0d0
     real(8) :: cme_surrogate_impact_b = 0.0d0
+    real(8) :: cme_surrogate_t_final = -1.0d0
     logical :: cme_surrogate_impact_b_is_set = .false.
 
     ! Fluid and field variables (fluid, Bfield, potential, conserved vars, etc)
@@ -169,6 +170,7 @@ contains
         cme_surrogate_chi = -1.0d0
         cme_surrogate_beta = -1.0d0
         cme_surrogate_impact_b = 0.0d0
+        cme_surrogate_t_final = -1.0d0
         cme_surrogate_impact_b_is_set = .false.
         call clear_wind_tunnel_metadata()
     end subroutine apply_default_runtime_configuration
@@ -301,11 +303,13 @@ contains
     subroutine configure_cme_surrogate_case()
         real(8), parameter :: rho_w = 1.0d0
         real(8), parameter :: pth_w = 1.0d0
+        real(8), parameter :: domain_min0 = -4.0d0
+        real(8), parameter :: domain_max0 = 4.0d0
         real(8), parameter :: x_cme0 = -2.0d0
         real(8), parameter :: radius0 = 0.30d0
         real(8), parameter :: interface_width0 = 0.06d0
         real(8), parameter :: t_final0 = 6.0d0
-        real(8) :: u_sw, delta_u, chi, beta_w, impact_b, u_cme, bmag
+        real(8) :: u_sw, delta_u, chi, beta_w, impact_b, u_cme, bmag, t_final_case
 
         u_sw = merge(cme_surrogate_u_sw, 0.6d0, cme_surrogate_u_sw > 0.0d0)
         delta_u = merge(cme_surrogate_delta_u, 0.9d0, cme_surrogate_delta_u > 0.0d0)
@@ -313,6 +317,7 @@ contains
         beta_w = merge(cme_surrogate_beta, 2.0d0, cme_surrogate_beta > 0.0d0)
         impact_b = 0.0d0
         if (cme_surrogate_impact_b_is_set) impact_b = cme_surrogate_impact_b
+        t_final_case = merge(cme_surrogate_t_final, t_final0, cme_surrogate_t_final > 0.0d0)
 
         if (u_sw <= 0.0d0) then
             print *, "ERROR: wind_u_sw must be positive for cme_surrogate_v1"
@@ -334,11 +339,15 @@ contains
             print *, "ERROR: wind_b must lie within [-0.5, 0.5] for cme_surrogate_v1"
             stop
         end if
+        if (t_final_case <= 0.0d0) then
+            print *, "ERROR: wind_t_final must be positive for cme_surrogate_v1"
+            stop
+        end if
 
         u_cme = u_sw + delta_u
         bmag = sqrt(2.0d0 * pth_w / beta_w)
 
-        call set_square_domain_and_runtime(-3.0d0, 3.0d0, t_final0)
+        call set_square_domain_and_runtime(domain_min0, domain_max0, t_final_case)
 
         wind_case_name = "cme_surrogate_v1"
         wind_pressure_equilibrium = .true.
@@ -575,6 +584,7 @@ contains
             print *, "  output_path  : optional (default: './outputs/')"
             print *, "  h5_filename  : optional (default: 'primitive_snaps.h5')"
             print *, "  wind_case    : optional key=value selector for problem_type=6"
+            print *, "  wind_t_final : optional key=value final time override for cme_surrogate_v1"
             print *, "  probe_preset : optional key=value selector for native-timestep virtual probes"
             print *, "  wind_u_sw / wind_delta_u / wind_chi / wind_beta / wind_b : optional cme_surrogate_v1 overrides"
             print *, "  target_M_s / target_beta : optional key=value overrides for problem_type=5"
@@ -728,6 +738,17 @@ contains
                                 stop
                             end if
                             cme_surrogate_impact_b_is_set = .true.
+
+                        case ("wind_t_final")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_t_final is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_t_final
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_t_final value: '", trim(value_str), "'"
+                                stop
+                            end if
 
                         case ("target_m_s")
                             if (problem_type /= 5) then

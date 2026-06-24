@@ -11,6 +11,8 @@ fixed:
   gamma: 1.6666666666666667
   rho_w: 1.0
   p_w: 1.0
+  domain_min: -4.0
+  domain_max: 4.0
   R0: 0.3
   interface_width: 0.06
   x_cme0: -2.0
@@ -26,8 +28,8 @@ parameter_ranges:
   - 0.6
   - 1.2
   chi:
-  - 6.0
-  - 24.0
+  - 2.0
+  - 5.0
   beta_w:
   - 0.5
   - 8.0
@@ -43,25 +45,25 @@ pilot:
   - case_label: nominal_baseline
     U_sw: 0.6
     DeltaU: 0.9
-    chi: 12.0
+    chi: 3.0
     beta_w: 2.0
     impact_parameter_b: 0.0
   - case_label: slow_low_chi_strong_field
     U_sw: 0.4
     DeltaU: 0.6
-    chi: 6.0
+    chi: 2.0
     beta_w: 0.5
     impact_parameter_b: 0.0
   - case_label: fast_high_chi_weak_field
     U_sw: 0.8
     DeltaU: 1.2
-    chi: 24.0
+    chi: 5.0
     beta_w: 8.0
     impact_parameter_b: 0.0
   - case_label: large_impact_parameter
     U_sw: 0.6
     DeltaU: 0.9
-    chi: 12.0
+    chi: 3.0
     beta_w: 2.0
     impact_parameter_b: 0.5
   comparison_times:

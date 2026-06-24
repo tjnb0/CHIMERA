@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import math
 import os
+import pty
 import re
+import select
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
@@ -27,10 +31,32 @@ PROBLEM_TYPE = 6
 WIND_CASE = "cme_surrogate_v1"
 PROBE_PRESET = "cme_surrogate_v1"
 COHORT_LABEL = "all"
+CME_SURROGATE_DOMAIN_MIN = -4.0
+CME_SURROGATE_DOMAIN_MAX = 4.0
 DIVB_PATTERN = re.compile(r"avg\(\|divB\|\)\s*=\s*([0-9.E+-]+)")
 PROGRESS_TIME_PATTERN = re.compile(r"t\s*=\s*([0-9.E+-]+)\s*,\s*avg\(\|divB\|\)")
 DATASET_SIGNAL_ORDER = ["rho", "P", "Vx", "Vy", "Bx", "By", "cme_fraction"]
 INPUT_PARAMETER_COLUMNS = ["U_sw", "DeltaU", "chi", "beta_w", "impact_parameter_b"]
+KNOWN_RUN_STATUSES = {
+    "running",
+    "completed",
+    "failed",
+    "incomplete",
+    "corrupted",
+    "terminated",
+    "stalled",
+    "timeout",
+    "stale",
+    "pending",
+    "skipped",
+}
+MONITOR_FAILURE_STATUSES = {"terminated", "stalled", "timeout"}
+RESUME_ELIGIBLE_STATUSES = {"pending", "failed", "terminated", "stalled", "timeout", "incomplete", "corrupted"}
+RUN_INDEX_WRITE_LOCK = threading.Lock()
+DEFAULT_HEARTBEAT_INTERVAL_S = 60.0
+DEFAULT_HDF5_CHECK_INTERVAL_S = 300.0
+DEFAULT_STALL_TIMEOUT_S = 1800.0
+DEFAULT_TERMINATION_GRACE_PERIOD_S = 10.0
 MANIFEST_COLUMNS = [
     "case_id",
     "seed",
@@ -133,6 +159,8 @@ DEFAULT_DESIGN_CONFIG: dict[str, Any] = {
         "gamma": 5.0 / 3.0,
         "rho_w": 1.0,
         "p_w": 1.0,
+        "domain_min": CME_SURROGATE_DOMAIN_MIN,
+        "domain_max": CME_SURROGATE_DOMAIN_MAX,
         "R0": 0.30,
         "interface_width": 0.06,
         "x_cme0": -2.0,
@@ -144,17 +172,17 @@ DEFAULT_DESIGN_CONFIG: dict[str, Any] = {
     "parameter_ranges": {
         "U_sw": [0.4, 0.8],
         "DeltaU": [0.6, 1.2],
-        "chi": [6.0, 24.0],
+        "chi": [2.0, 5.0],
         "beta_w": [0.5, 8.0],
         "impact_parameter_b": [-0.5, 0.5],
     },
     "pilot": {
         "resolutions": [160, 192, 256],
         "cases": [
-            {"case_label": "nominal_baseline", "U_sw": 0.6, "DeltaU": 0.9, "chi": 12.0, "beta_w": 2.0, "impact_parameter_b": 0.0},
-            {"case_label": "slow_low_chi_strong_field", "U_sw": 0.4, "DeltaU": 0.6, "chi": 6.0, "beta_w": 0.5, "impact_parameter_b": 0.0},
-            {"case_label": "fast_high_chi_weak_field", "U_sw": 0.8, "DeltaU": 1.2, "chi": 24.0, "beta_w": 8.0, "impact_parameter_b": 0.0},
-            {"case_label": "large_impact_parameter", "U_sw": 0.6, "DeltaU": 0.9, "chi": 12.0, "beta_w": 2.0, "impact_parameter_b": 0.5},
+            {"case_label": "nominal_baseline", "U_sw": 0.6, "DeltaU": 0.9, "chi": 3.0, "beta_w": 2.0, "impact_parameter_b": 0.0},
+            {"case_label": "slow_low_chi_strong_field", "U_sw": 0.4, "DeltaU": 0.6, "chi": 2.0, "beta_w": 0.5, "impact_parameter_b": 0.0},
+            {"case_label": "fast_high_chi_weak_field", "U_sw": 0.8, "DeltaU": 1.2, "chi": 5.0, "beta_w": 8.0, "impact_parameter_b": 0.0},
+            {"case_label": "large_impact_parameter", "U_sw": 0.6, "DeltaU": 0.9, "chi": 3.0, "beta_w": 2.0, "impact_parameter_b": 0.5},
         ],
         "comparison_times": [2.0, 3.0, 4.0, 5.0, 6.0],
     },
@@ -285,10 +313,20 @@ def sobol_unit_samples(n_cases: int, seed: int) -> np.ndarray:
 
 
 def parameter_hash(row: Mapping[str, Any]) -> str:
+    default_fixed = DEFAULT_DESIGN_CONFIG["fixed"]
     payload = {
         "wind_case": row["wind_case"],
         "probe_preset": row["probe_preset"],
         "production_resolution": int(row["production_resolution"]),
+        "x_cme0": _format_float(float(row.get("x_cme0", default_fixed["x_cme0"]))),
+        "R0": _format_float(float(row.get("R0", default_fixed["R0"]))),
+        "interface_width": _format_float(float(row.get("interface_width", default_fixed["interface_width"]))),
+        "x_sensor_center": _format_float(float(row.get("x_sensor_center", default_fixed["x_sensor_center"]))),
+        "y_sensor_center": _format_float(float(row.get("y_sensor_center", default_fixed["y_sensor_center"]))),
+        "t_final": _format_float(float(row.get("t_final", default_fixed["t_final"]))),
+        "Nt": int(row.get("Nt", default_fixed["Nt"])),
+        "domain_min": _format_float(float(row.get("domain_min", default_fixed["domain_min"]))),
+        "domain_max": _format_float(float(row.get("domain_max", default_fixed["domain_max"]))),
     }
     for name in INPUT_PARAMETER_COLUMNS:
         payload[name] = _format_float(float(row[name]))
@@ -324,7 +362,7 @@ def compute_derived_parameters(frame: pd.DataFrame, config: Mapping[str, Any]) -
     sensor_x, sensor_y = sensor_layout(radius, x_center=float(fixed["x_sensor_center"]), y_center=float(fixed["y_sensor_center"]))
     sensor_x_json = json.dumps(sensor_x.tolist())
     sensor_y_json = json.dumps(sensor_y.tolist())
-    dx = 6.0 / float(resolution)
+    dx = (float(fixed["domain_max"]) - float(fixed["domain_min"])) / float(resolution)
 
     derived = pd.DataFrame(
         {
@@ -389,6 +427,8 @@ def build_manifest_tables(config: Mapping[str, Any]) -> tuple[pd.DataFrame, pd.D
     )
     manifest["U_cme"] = manifest["U_sw"] + manifest["DeltaU"]
     manifest["y_cme0"] = manifest["impact_parameter_b"] * manifest["R0"]
+    manifest["domain_min"] = float(fixed["domain_min"])
+    manifest["domain_max"] = float(fixed["domain_max"])
     manifest["parameter_hash"] = [parameter_hash(row) for row in manifest.to_dict(orient="records")]
     manifest = manifest[MANIFEST_COLUMNS]
 
@@ -423,6 +463,8 @@ def build_pilot_cases_table(config: Mapping[str, Any]) -> pd.DataFrame:
                 "t_final": float(fixed["t_final"]),
                 "Nt": int(fixed["Nt"]),
                 "production_resolution": int(resolution),
+                "domain_min": float(fixed["domain_min"]),
+                "domain_max": float(fixed["domain_max"]),
             }
             row["parameter_hash"] = parameter_hash(row)
             rows.append(row)
@@ -431,6 +473,8 @@ def build_pilot_cases_table(config: Mapping[str, Any]) -> pd.DataFrame:
 
 def build_parameter_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     payload = {key: row[key] for key in MANIFEST_COLUMNS if key in row}
+    payload["domain_min"] = float(row.get("domain_min", DEFAULT_DESIGN_CONFIG["fixed"]["domain_min"]))
+    payload["domain_max"] = float(row.get("domain_max", DEFAULT_DESIGN_CONFIG["fixed"]["domain_max"]))
     payload["problem_type"] = PROBLEM_TYPE
     return payload
 
@@ -450,7 +494,101 @@ def build_chimera_command(repo_path: Path, row: Mapping[str, Any], run_dir: Path
         f"wind_chi={_format_float(float(row['chi']))}",
         f"wind_beta={_format_float(float(row['beta_w']))}",
         f"wind_b={_format_float(float(row['impact_parameter_b']))}",
+        f"wind_t_final={_format_float(float(row['t_final']))}",
     ]
+
+
+def _safe_file_size(path: Path) -> int:
+    try:
+        return int(path.stat().st_size)
+    except FileNotFoundError:
+        return 0
+
+
+def _format_size_bytes(size_bytes: int) -> str:
+    units = ["B", "KB", "MB", "GB", "TB"]
+    value = float(max(size_bytes, 0))
+    unit_index = 0
+    while value >= 1024.0 and unit_index < len(units) - 1:
+        value /= 1024.0
+        unit_index += 1
+    if unit_index == 0:
+        return f"{int(value)}{units[unit_index]}"
+    return f"{value:.1f}{units[unit_index]}"
+
+
+def _format_optional_float(value: float) -> str:
+    if not math.isfinite(value):
+        return "n/a"
+    return f"{value:.2f}"
+
+
+def _tail_text(path: Path, max_bytes: int = 8192) -> str:
+    if not path.exists():
+        return ""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(size - max_bytes, 0), os.SEEK_SET)
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def _tail_last_log_line(path: Path, max_bytes: int = 8192) -> str:
+    text = _tail_text(path, max_bytes=max_bytes)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _extract_latest_time_from_text(text: str) -> float:
+    matches = [float(match.replace("D", "E")) for match in PROGRESS_TIME_PATTERN.findall(text)]
+    if not matches:
+        return math.nan
+    return float(matches[-1])
+
+
+def _heartbeat_signature(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        int(payload.get("run_log_size_bytes", 0) or 0),
+        int(payload.get("field_h5_size_bytes", 0) or 0),
+        int(payload.get("probe_h5_size_bytes", 0) or 0),
+        float(payload.get("inferred_latest_time", math.nan)),
+        int(payload.get("inferred_n_field_snapshots", 0) or 0),
+        int(payload.get("inferred_n_probe_samples", 0) or 0),
+    )
+
+
+def _heartbeat_progress_state(
+    heartbeat_payload: Mapping[str, Any],
+    stall_timeout_s: float,
+    *,
+    now: datetime | None = None,
+) -> str:
+    status = str(heartbeat_payload.get("status", ""))
+    if status in {"stalled", "timeout"}:
+        return "stalled"
+    if status != "running":
+        return "inactive"
+    now = now or datetime.now(timezone.utc)
+    last_progress_at = str(heartbeat_payload.get("last_progress_at", ""))
+    if not last_progress_at:
+        return "unknown"
+    progress_dt = datetime.fromisoformat(last_progress_at.replace("Z", "+00:00"))
+    progress_age_s = (now - progress_dt).total_seconds()
+    if stall_timeout_s > 0.0 and progress_age_s > stall_timeout_s:
+        return "stalled"
+    return "active"
+
+
+def advance_progress_state(
+    previous_signature: tuple[Any, ...] | None,
+    previous_last_progress_at: str,
+    heartbeat_payload: Mapping[str, Any],
+    observed_at: str,
+) -> tuple[tuple[Any, ...], str, bool]:
+    signature = _heartbeat_signature(heartbeat_payload)
+    if previous_signature is None or signature != previous_signature:
+        return signature, observed_at, True
+    return signature, previous_last_progress_at, False
 
 
 def case_run_paths(experiment_dir: Path, case_id: str) -> dict[str, Path]:
@@ -462,9 +600,119 @@ def case_run_paths(experiment_dir: Path, case_id: str) -> dict[str, Path]:
         "parameters_file": run_dir / "parameters.json",
         "status_file": run_dir / "status.json",
         "log_file": run_dir / "run.log",
+        "heartbeat_file": run_dir / "heartbeat.json",
         "field_h5": run_dir / "fields.h5",
         "probe_h5": run_dir / "probes.h5",
     }
+
+
+def infer_partial_hdf5_progress(field_path: Path, probe_path: Path) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "field_h5_size_bytes": _safe_file_size(field_path),
+        "probe_h5_size_bytes": _safe_file_size(probe_path),
+        "field_h5_latest_time": math.nan,
+        "probe_h5_latest_time": math.nan,
+        "inferred_n_field_snapshots": 0,
+        "inferred_n_probe_samples": 0,
+    }
+
+    if summary["field_h5_size_bytes"] > 0:
+        try:
+            with h5py.File(field_path, "r") as handle:
+                if "time" in handle and "sim_time" in handle["time"]:
+                    time_axis = handle["time/sim_time"]
+                    n_samples = int(len(time_axis))
+                    summary["inferred_n_field_snapshots"] = n_samples
+                    if n_samples > 0:
+                        summary["field_h5_latest_time"] = float(time_axis[n_samples - 1])
+        except Exception:  # noqa: BLE001
+            pass
+
+    if summary["probe_h5_size_bytes"] > 0:
+        try:
+            with h5py.File(probe_path, "r") as handle:
+                if "time" in handle and "sim_time" in handle["time"]:
+                    time_axis = handle["time/sim_time"]
+                    n_samples = int(len(time_axis))
+                    summary["inferred_n_probe_samples"] = n_samples
+                    if n_samples > 0:
+                        summary["probe_h5_latest_time"] = float(time_axis[n_samples - 1])
+        except Exception:  # noqa: BLE001
+            pass
+
+    latest_candidates = [
+        float(summary["field_h5_latest_time"]),
+        float(summary["probe_h5_latest_time"]),
+    ]
+    finite_candidates = [value for value in latest_candidates if math.isfinite(value)]
+    summary["inferred_latest_time"] = max(finite_candidates) if finite_candidates else math.nan
+    return summary
+
+
+def build_heartbeat_payload(
+    *,
+    case_id: str,
+    pid: int | None,
+    started_at: str,
+    command: str,
+    log_file: Path,
+    field_h5: Path,
+    probe_h5: Path,
+    final_time_target: float,
+    status: str,
+    elapsed_wall_time_s: float,
+    last_heartbeat_at: str,
+    run_log_size_bytes: int,
+    last_log_line: str,
+    inferred_latest_time: float,
+    inferred_n_field_snapshots: int,
+    inferred_n_probe_samples: int,
+    field_h5_size_bytes: int,
+    probe_h5_size_bytes: int,
+    last_progress_at: str,
+) -> dict[str, Any]:
+    last_progress_dt = datetime.fromisoformat(last_progress_at.replace("Z", "+00:00"))
+    heartbeat_dt = datetime.fromisoformat(last_heartbeat_at.replace("Z", "+00:00"))
+    payload = {
+        "case_id": case_id,
+        "pid": int(pid) if pid is not None else None,
+        "started_at": started_at,
+        "last_heartbeat_at": last_heartbeat_at,
+        "elapsed_wall_time_s": float(elapsed_wall_time_s),
+        "command": command,
+        "log_file": str(log_file),
+        "field_h5": str(field_h5),
+        "probe_h5": str(probe_h5),
+        "field_h5_size_bytes": int(field_h5_size_bytes),
+        "probe_h5_size_bytes": int(probe_h5_size_bytes),
+        "run_log_size_bytes": int(run_log_size_bytes),
+        "last_log_line": last_log_line,
+        "final_time_target": float(final_time_target),
+        "inferred_latest_time": float(inferred_latest_time),
+        "inferred_n_field_snapshots": int(inferred_n_field_snapshots),
+        "inferred_n_probe_samples": int(inferred_n_probe_samples),
+        "status": status,
+        "last_progress_at": last_progress_at,
+        "progress_age_s": max(0.0, (heartbeat_dt - last_progress_dt).total_seconds()),
+        "progress_active": status == "running",
+    }
+    return payload
+
+
+def write_heartbeat_file(path: Path, payload: Mapping[str, Any]) -> None:
+    write_json_atomic(path, dict(payload))
+
+
+def read_heartbeat_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return payload
 
 
 def build_pending_record(row: Mapping[str, Any], experiment_dir: Path) -> dict[str, Any]:
@@ -484,6 +732,7 @@ def build_pending_record(row: Mapping[str, Any], experiment_dir: Path) -> dict[s
         "log_file": str(paths["log_file"]),
         "parameters_file": str(paths["parameters_file"]),
         "status_file": str(paths["status_file"]),
+        "heartbeat_file": str(paths["heartbeat_file"]),
         "field_h5": str(paths["field_h5"]),
         "probe_h5": str(paths["probe_h5"]),
         "final_time_target": float(row["t_final"]),
@@ -528,6 +777,38 @@ def load_run_index(path: Path | str) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=RUN_INDEX_COLUMNS)
     return pd.read_csv(path)
+
+
+def update_run_index_record(experiment_dir: Path, record: Mapping[str, Any]) -> None:
+    run_index_path = Path(experiment_dir) / "run_index.csv"
+    with RUN_INDEX_WRITE_LOCK:
+        run_index = load_run_index(run_index_path)
+        for column in RUN_INDEX_COLUMNS:
+            if column not in run_index.columns:
+                run_index[column] = pd.Series(dtype="object")
+        run_index = run_index[RUN_INDEX_COLUMNS].astype("object")
+
+        row_df = pd.DataFrame([{column: record.get(column, math.nan) for column in RUN_INDEX_COLUMNS}], columns=RUN_INDEX_COLUMNS)
+        case_id = str(record["case_id"])
+        if run_index.empty or "case_id" not in run_index.columns or case_id not in set(run_index["case_id"].astype(str)):
+            run_index = pd.concat([run_index[RUN_INDEX_COLUMNS], row_df], ignore_index=True)
+        else:
+            mask = run_index["case_id"].astype(str) == case_id
+            for column in RUN_INDEX_COLUMNS:
+                run_index.loc[mask, column] = row_df.iloc[0][column]
+        write_dataframe_atomic(run_index[RUN_INDEX_COLUMNS], run_index_path)
+
+
+def persist_status_record(
+    status_path: Path,
+    record: Mapping[str, Any],
+    experiment_dir: Path,
+    *,
+    update_run_index: bool = True,
+) -> None:
+    write_json_atomic(status_path, dict(record))
+    if update_run_index:
+        update_run_index_record(experiment_dir, record)
 
 
 def read_text_scalar(dataset: h5py.Dataset) -> str:
@@ -1015,10 +1296,16 @@ def validate_run(
             "log_file": str(paths["log_file"]),
             "parameters_file": str(paths["parameters_file"]),
             "status_file": str(paths["status_file"]),
+            "heartbeat_file": str(paths["heartbeat_file"]),
             "field_h5": str(paths["field_h5"]),
             "probe_h5": str(paths["probe_h5"]),
         }
     )
+    if record["status"] not in KNOWN_RUN_STATUSES:
+        unknown_status = str(record["status"])
+        record["status"] = "corrupted"
+        record["failure_reason"] = f"unknown_status:{unknown_status}"
+        return record
 
     issues: list[str] = []
     parameter_payload: dict[str, Any] = {}
@@ -1034,6 +1321,15 @@ def validate_run(
             record["failure_reason"] = "parameter_hash_mismatch"
             return record
 
+    log_path = Path(record["log_file"])
+    record["completion_fraction"] = _parse_completion_fraction_from_log(
+        log_path,
+        float(record["final_time_target"]),
+    )
+    record["max_avg_abs_divB"] = _parse_max_divb_from_log(log_path)
+
+    prior_status = str(record["status"])
+
     if record["status"] == "running" and record["started_at"]:
         started_at = datetime.fromisoformat(record["started_at"].replace("Z", "+00:00"))
         if datetime.now(timezone.utc) - started_at > timedelta(hours=stale_after_hours):
@@ -1048,11 +1344,6 @@ def validate_run(
     exit_code_value = int(exit_code) if exit_code_is_set else None
 
     if record["status"] == "running":
-        record["completion_fraction"] = _parse_completion_fraction_from_log(
-            Path(record["log_file"]),
-            float(record["final_time_target"]),
-        )
-        record["max_avg_abs_divB"] = _parse_max_divb_from_log(Path(record["log_file"]))
         record["failure_reason"] = ""
         if exit_code_is_set and exit_code_value is not None and exit_code_value != 0:
             record["status"] = "failed"
@@ -1063,6 +1354,11 @@ def validate_run(
             return record
 
     if not field_exists and not probe_exists:
+        if prior_status in MONITOR_FAILURE_STATUSES:
+            record["status"] = prior_status
+            record["quality_pass"] = False
+            record["failure_reason"] = record["failure_reason"] or f"{prior_status}_without_complete_outputs"
+            return record
         if exit_code_is_set and exit_code_value is not None and exit_code_value != 0:
             record["status"] = "failed"
             record["quality_pass"] = False
@@ -1073,6 +1369,11 @@ def validate_run(
         return record
 
     if not field_exists or not probe_exists:
+        if prior_status in MONITOR_FAILURE_STATUSES:
+            record["status"] = prior_status
+            record["quality_pass"] = False
+            record["failure_reason"] = record["failure_reason"] or "missing_fields_or_probes"
+            return record
         if exit_code_is_set and exit_code_value is not None and exit_code_value != 0:
             record["status"] = "failed"
             record["quality_pass"] = False
@@ -1085,6 +1386,11 @@ def validate_run(
     try:
         field_summary = summarize_field_file(Path(record["field_h5"]))
     except Exception as exc:  # noqa: BLE001
+        if prior_status in MONITOR_FAILURE_STATUSES:
+            record["status"] = prior_status
+            record["quality_pass"] = False
+            record["failure_reason"] = record["failure_reason"] or f"partial_field_output: {exc}"
+            return record
         record["status"] = "corrupted"
         record["failure_reason"] = f"field_validation_failed: {exc}"
         return record
@@ -1092,13 +1398,18 @@ def validate_run(
     try:
         probe_summary = summarize_probe_file(Path(record["probe_h5"]), float(DEFAULT_DESIGN_CONFIG["quality_thresholds"]["central_probe_threshold"]))
     except Exception as exc:  # noqa: BLE001
+        if prior_status in MONITOR_FAILURE_STATUSES:
+            record["status"] = prior_status
+            record["quality_pass"] = False
+            record["failure_reason"] = record["failure_reason"] or f"partial_probe_output: {exc}"
+            return record
         record["status"] = "corrupted"
         record["failure_reason"] = f"probe_validation_failed: {exc}"
         return record
 
     record.update(field_summary)
     record.update(probe_summary)
-    record["max_avg_abs_divB"] = _parse_max_divb_from_log(Path(record["log_file"]))
+    record["max_avg_abs_divB"] = _parse_max_divb_from_log(log_path)
     record["completion_fraction"] = min(
         1.0,
         max(0.0, float(record["final_time_reached"]) / max(float(record["final_time_target"]), 1.0e-12)),
@@ -1118,7 +1429,10 @@ def validate_run(
     if not bool(record["central_probe_detects_tracer"]):
         issues.append("no_central_arrival")
 
-    if exit_code_is_set and exit_code_value is not None and exit_code_value != 0:
+    if prior_status in MONITOR_FAILURE_STATUSES:
+        record["status"] = prior_status
+        issues.append(prior_status)
+    elif exit_code_is_set and exit_code_value is not None and exit_code_value != 0:
         record["status"] = "failed"
         issues.append(f"exit_code_{exit_code_value}")
     else:
@@ -1154,6 +1468,9 @@ def summarize_status_counts(run_index: pd.DataFrame) -> dict[str, Any]:
         "running": int(counts.get("running", 0)),
         "completed": int(counts.get("completed", 0)),
         "failed": int(counts.get("failed", 0)),
+        "terminated": int(counts.get("terminated", 0)),
+        "stalled": int(counts.get("stalled", 0)),
+        "timeout": int(counts.get("timeout", 0)),
         "incomplete": int(counts.get("incomplete", 0)),
         "corrupted": int(counts.get("corrupted", 0)),
         "stale": int(counts.get("stale", 0)),
@@ -1175,6 +1492,86 @@ def write_verification_report(experiment_dir: Path, run_index: pd.DataFrame) -> 
     write_json_atomic(experiment_dir / "verification_report.json", report.to_dict(orient="records"))
 
 
+def summarize_running_case(
+    row: Mapping[str, Any],
+    experiment_dir: Path,
+    *,
+    stall_timeout_s: float,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    paths = case_run_paths(experiment_dir, str(row["case_id"]))
+    heartbeat = read_heartbeat_file(paths["heartbeat_file"])
+    last_heartbeat_at = str(heartbeat.get("last_heartbeat_at", ""))
+    heartbeat_age_s = math.inf
+    if last_heartbeat_at:
+        heartbeat_dt = datetime.fromisoformat(last_heartbeat_at.replace("Z", "+00:00"))
+        heartbeat_age_s = max(0.0, (now - heartbeat_dt).total_seconds())
+
+    started_at = str(heartbeat.get("started_at", row.get("started_at", "")))
+    elapsed_wall_time_s = float(heartbeat.get("elapsed_wall_time_s", math.nan))
+    if started_at and not math.isfinite(elapsed_wall_time_s):
+        started_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        elapsed_wall_time_s = max(0.0, (now - started_dt).total_seconds())
+
+    field_size = int(heartbeat.get("field_h5_size_bytes", _safe_file_size(paths["field_h5"])) or 0)
+    probe_size = int(heartbeat.get("probe_h5_size_bytes", _safe_file_size(paths["probe_h5"])) or 0)
+    log_size = int(heartbeat.get("run_log_size_bytes", _safe_file_size(paths["log_file"])) or 0)
+    last_log_line = str(heartbeat.get("last_log_line", "")) or _tail_last_log_line(paths["log_file"])
+    latest_time = float(heartbeat.get("inferred_latest_time", math.nan))
+    final_time_target = float(heartbeat.get("final_time_target", row.get("final_time_target", math.nan)))
+    n_field_snapshots = int(heartbeat.get("inferred_n_field_snapshots", 0) or 0)
+    n_probe_samples = int(heartbeat.get("inferred_n_probe_samples", 0) or 0)
+    status = str(heartbeat.get("status", row.get("status", "running")))
+    progress_state = _heartbeat_progress_state(heartbeat, stall_timeout_s, now=now) if heartbeat else "unknown"
+
+    return {
+        "case_id": str(row["case_id"]),
+        "pid": heartbeat.get("pid"),
+        "elapsed_wall_time_s": elapsed_wall_time_s,
+        "heartbeat_age_s": heartbeat_age_s,
+        "inferred_latest_time": latest_time,
+        "final_time_target": final_time_target,
+        "field_h5_size_bytes": field_size,
+        "probe_h5_size_bytes": probe_size,
+        "run_log_size_bytes": log_size,
+        "last_log_line": last_log_line,
+        "inferred_n_field_snapshots": n_field_snapshots,
+        "inferred_n_probe_samples": n_probe_samples,
+        "progress_state": progress_state,
+        "status": status,
+    }
+
+
+def format_running_case_line(summary: Mapping[str, Any]) -> str:
+    pid = summary.get("pid")
+    pid_text = str(pid) if pid not in (None, "", math.nan) else "n/a"
+    heartbeat_age_s = float(summary.get("heartbeat_age_s", math.nan))
+    heartbeat_age_text = "n/a" if not math.isfinite(heartbeat_age_s) else f"{heartbeat_age_s:.0f}s"
+    return (
+        f"{summary['case_id']} pid={pid_text} elapsed={float(summary['elapsed_wall_time_s']):.0f}s "
+        f"heartbeat_age={heartbeat_age_text} latest_t={_format_optional_float(float(summary['inferred_latest_time']))}/"
+        f"{_format_optional_float(float(summary['final_time_target']))} "
+        f"field={_format_size_bytes(int(summary['field_h5_size_bytes']))} "
+        f"probes={_format_size_bytes(int(summary['probe_h5_size_bytes']))} "
+        f"log={_format_size_bytes(int(summary['run_log_size_bytes']))} "
+        f"snapshots={int(summary['inferred_n_field_snapshots'])} "
+        f"probe_samples={int(summary['inferred_n_probe_samples'])} "
+        f"progress={summary['progress_state']} status={summary['status']} "
+        f"last_log={str(summary['last_log_line']) or '<none>'}"
+    )
+
+
+def inspect_running_cases(run_index: pd.DataFrame, experiment_dir: Path, *, stall_timeout_s: float) -> list[dict[str, Any]]:
+    if run_index.empty:
+        return []
+    running_rows = run_index[run_index["status"] == "running"]
+    return [
+        summarize_running_case(row, experiment_dir, stall_timeout_s=stall_timeout_s)
+        for row in running_rows.to_dict(orient="records")
+    ]
+
+
 def ensure_new_run_target(experiment_dir: Path) -> None:
     if not experiment_dir.exists():
         experiment_dir.mkdir(parents=True, exist_ok=True)
@@ -1190,6 +1587,9 @@ def select_cases_for_execution(
     *,
     resume: bool = False,
     restart_failed: bool = False,
+    restart_terminated: bool = False,
+    restart_stalled: bool = False,
+    restart_timeout: bool = False,
     restart_incomplete: bool = False,
     restart_corrupted: bool = False,
     restart_stale: bool = False,
@@ -1210,9 +1610,15 @@ def select_cases_for_execution(
     else:
         allowed_statuses = set()
         if resume:
-            allowed_statuses.update({"pending", "failed", "incomplete", "corrupted"})
+            allowed_statuses.update(RESUME_ELIGIBLE_STATUSES)
         if restart_failed:
             allowed_statuses.add("failed")
+        if restart_terminated:
+            allowed_statuses.add("terminated")
+        if restart_stalled:
+            allowed_statuses.add("stalled")
+        if restart_timeout:
+            allowed_statuses.add("timeout")
         if restart_incomplete:
             allowed_statuses.add("incomplete")
         if restart_corrupted:
@@ -1228,42 +1634,373 @@ def select_cases_for_execution(
     return selection
 
 
-def execute_case_worker(repo_path: Path, experiment_dir: Path, manifest_row: Mapping[str, Any], stale_after_hours: float) -> dict[str, Any]:
+def _build_runtime_status_record(
+    manifest_row: Mapping[str, Any],
+    experiment_dir: Path,
+    *,
+    status: str,
+    started_at: str,
+    elapsed_wall_time_s: float,
+    exit_code: int | float,
+    completion_fraction: float,
+    failure_reason: str,
+    max_avg_abs_divb: float,
+    finished_at: str = "",
+) -> dict[str, Any]:
+    record = build_pending_record(manifest_row, experiment_dir)
+    record.update(
+        {
+            "status": status,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "wall_time_s": float(elapsed_wall_time_s),
+            "exit_code": exit_code,
+            "completion_fraction": float(completion_fraction),
+            "failure_reason": failure_reason,
+            "max_avg_abs_divB": max_avg_abs_divb,
+        }
+    )
+    return record
+
+
+def _drain_process_output(
+    master_fd: int,
+    log_handle,
+    stream_state: dict[str, Any],
+    *,
+    drain_all: bool = False,
+) -> bool:
+    had_data = False
+    while True:
+        if not drain_all:
+            ready, _, _ = select.select([master_fd], [], [], 0.0)
+            if master_fd not in ready:
+                break
+        try:
+            chunk = os.read(master_fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        had_data = True
+        log_handle.write(chunk)
+        log_handle.flush()
+        stream_state["run_log_size_bytes"] += len(chunk)
+        text = stream_state["decoder"].decode(chunk)
+        if not text:
+            if not drain_all:
+                break
+            continue
+
+        combined = stream_state["line_buffer"] + text
+        if combined.endswith("\n") or combined.endswith("\r"):
+            lines = combined.splitlines()
+            stream_state["line_buffer"] = ""
+        else:
+            split_lines = combined.splitlines()
+            if combined:
+                stream_state["line_buffer"] = split_lines.pop() if split_lines else combined
+                lines = split_lines
+            else:
+                lines = []
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            stream_state["last_log_line"] = stripped
+            latest_time = _extract_latest_time_from_text(stripped)
+            if math.isfinite(latest_time):
+                stream_state["latest_log_time"] = latest_time
+            divb_matches = [float(match.replace("D", "E")) for match in DIVB_PATTERN.findall(stripped)]
+            if divb_matches:
+                stream_state["max_avg_abs_divb"] = max(stream_state["max_avg_abs_divb"], max(divb_matches))
+        if not drain_all:
+            break
+    return had_data
+
+
+def format_live_heartbeat_line(heartbeat_payload: Mapping[str, Any]) -> str:
+    return (
+        f"{heartbeat_payload['case_id']} elapsed={float(heartbeat_payload['elapsed_wall_time_s']):.0f}s "
+        f"log={_format_size_bytes(int(heartbeat_payload['run_log_size_bytes']))} "
+        f"field={_format_size_bytes(int(heartbeat_payload['field_h5_size_bytes']))} "
+        f"probes={_format_size_bytes(int(heartbeat_payload['probe_h5_size_bytes']))} "
+        f"latest_t={_format_optional_float(float(heartbeat_payload['inferred_latest_time']))}/"
+        f"{_format_optional_float(float(heartbeat_payload['final_time_target']))} "
+        f"snapshots={int(heartbeat_payload['inferred_n_field_snapshots'])} "
+        f"probe_samples={int(heartbeat_payload['inferred_n_probe_samples'])} "
+        f"status={heartbeat_payload['status']}"
+    )
+
+
+def execute_case_worker(
+    repo_path: Path,
+    experiment_dir: Path,
+    manifest_row: Mapping[str, Any],
+    stale_after_hours: float,
+    monitor_options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    monitor_options = dict(monitor_options or {})
+    heartbeat_interval_s = max(float(monitor_options.get("heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL_S)), 0.1)
+    hdf5_check_interval_s = float(monitor_options.get("hdf5_check_interval_s", DEFAULT_HDF5_CHECK_INTERVAL_S))
+    stall_timeout_s = max(float(monitor_options.get("stall_timeout_s", DEFAULT_STALL_TIMEOUT_S) or 0.0), 0.0)
+    max_runtime_s = monitor_options.get("max_runtime_s")
+    max_runtime_s = None if max_runtime_s in (None, "", 0, 0.0) else max(float(max_runtime_s), 0.0)
+    live_log = bool(monitor_options.get("live_log", False))
+    termination_grace_period_s = max(
+        float(monitor_options.get("termination_grace_period_s", DEFAULT_TERMINATION_GRACE_PERIOD_S)),
+        1.0,
+    )
+
     paths = case_run_paths(experiment_dir, str(manifest_row["case_id"]))
     paths["run_dir"].mkdir(parents=True, exist_ok=True)
 
     command = build_chimera_command(repo_path, manifest_row, paths["run_dir"])
+    command_text = shlex.join(command)
     parameters_payload = build_parameter_payload(manifest_row)
-    write_text_atomic(paths["command_file"], shlex.join(command) + "\n")
+    write_text_atomic(paths["command_file"], command_text + "\n")
     write_json_atomic(paths["parameters_file"], parameters_payload)
 
     started_at = utc_now_iso()
-    running_record = build_pending_record(manifest_row, experiment_dir)
-    running_record.update(
-        {
-            "status": "running",
-            "started_at": started_at,
-            "exit_code": math.nan,
-            "completion_fraction": 0.0,
-        }
+    running_record = _build_runtime_status_record(
+        manifest_row,
+        experiment_dir,
+        status="running",
+        started_at=started_at,
+        elapsed_wall_time_s=0.0,
+        exit_code=math.nan,
+        completion_fraction=0.0,
+        failure_reason="",
+        max_avg_abs_divb=math.nan,
     )
-    write_json_atomic(paths["status_file"], running_record)
+    persist_status_record(paths["status_file"], running_record, experiment_dir)
 
     env = os.environ.copy()
     env.setdefault("OMP_NUM_THREADS", "1")
+    start_monotonic = time.monotonic()
+    final_status_override: str | None = None
+    final_failure_reason = ""
+    process: subprocess.Popen[bytes] | None = None
+    keyboard_interrupt = False
+    last_progress_at = started_at
+    last_signature: tuple[Any, ...] | None = None
+    hdf5_cache = infer_partial_hdf5_progress(paths["field_h5"], paths["probe_h5"])
+    stream_state: dict[str, Any] = {
+        "decoder": codecs.getincrementaldecoder("utf-8")("replace"),
+        "line_buffer": "",
+        "last_log_line": "",
+        "latest_log_time": math.nan,
+        "max_avg_abs_divb": math.nan,
+        "run_log_size_bytes": 0,
+    }
+    master_fd, slave_fd = pty.openpty()
 
-    start = time.perf_counter()
-    with paths["log_file"].open("w", encoding="utf-8") as log_handle:
-        completed = subprocess.run(
-            command,
-            cwd=str(repo_path),
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-        )
-    elapsed = time.perf_counter() - start
+    try:
+        with paths["log_file"].open("wb", buffering=0) as log_handle:
+            process = subprocess.Popen(
+                command,
+                cwd=str(repo_path),
+                stdout=slave_fd,
+                stderr=slave_fd,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+
+            initial_heartbeat = build_heartbeat_payload(
+                case_id=str(manifest_row["case_id"]),
+                pid=process.pid,
+                started_at=started_at,
+                command=command_text,
+                log_file=paths["log_file"],
+                field_h5=paths["field_h5"],
+                probe_h5=paths["probe_h5"],
+                final_time_target=float(manifest_row["t_final"]),
+                status="running",
+                elapsed_wall_time_s=0.0,
+                last_heartbeat_at=started_at,
+                run_log_size_bytes=0,
+                last_log_line="",
+                inferred_latest_time=math.nan,
+                inferred_n_field_snapshots=int(hdf5_cache["inferred_n_field_snapshots"]),
+                inferred_n_probe_samples=int(hdf5_cache["inferred_n_probe_samples"]),
+                field_h5_size_bytes=int(hdf5_cache["field_h5_size_bytes"]),
+                probe_h5_size_bytes=int(hdf5_cache["probe_h5_size_bytes"]),
+                last_progress_at=started_at,
+            )
+            last_signature, last_progress_at, _ = advance_progress_state(None, started_at, initial_heartbeat, started_at)
+            initial_heartbeat["last_progress_at"] = last_progress_at
+            write_heartbeat_file(paths["heartbeat_file"], initial_heartbeat)
+
+            next_heartbeat_at = start_monotonic + heartbeat_interval_s
+            next_hdf5_check_at = start_monotonic + max(hdf5_check_interval_s, 0.1)
+
+            while True:
+                loop_now = time.monotonic()
+                timeout_s = max(0.0, min(0.25, next_heartbeat_at - loop_now))
+                ready, _, _ = select.select([master_fd], [], [], timeout_s)
+                if master_fd in ready:
+                    _drain_process_output(master_fd, log_handle, stream_state)
+
+                loop_now = time.monotonic()
+                if hdf5_check_interval_s <= 0.0 or loop_now >= next_hdf5_check_at:
+                    hdf5_cache = infer_partial_hdf5_progress(paths["field_h5"], paths["probe_h5"])
+                    next_hdf5_check_at = loop_now + max(hdf5_check_interval_s, 0.1)
+                else:
+                    hdf5_cache["field_h5_size_bytes"] = _safe_file_size(paths["field_h5"])
+                    hdf5_cache["probe_h5_size_bytes"] = _safe_file_size(paths["probe_h5"])
+
+                process_returncode = process.poll()
+                should_emit_heartbeat = loop_now >= next_heartbeat_at or process_returncode is not None
+                if should_emit_heartbeat:
+                    heartbeat_at = utc_now_iso()
+                    latest_time_candidates = [
+                        float(stream_state["latest_log_time"]),
+                        float(hdf5_cache.get("inferred_latest_time", math.nan)),
+                    ]
+                    finite_latest = [value for value in latest_time_candidates if math.isfinite(value)]
+                    inferred_latest_time = max(finite_latest) if finite_latest else math.nan
+                    candidate_heartbeat = build_heartbeat_payload(
+                        case_id=str(manifest_row["case_id"]),
+                        pid=process.pid,
+                        started_at=started_at,
+                        command=command_text,
+                        log_file=paths["log_file"],
+                        field_h5=paths["field_h5"],
+                        probe_h5=paths["probe_h5"],
+                        final_time_target=float(manifest_row["t_final"]),
+                        status="running",
+                        elapsed_wall_time_s=loop_now - start_monotonic,
+                        last_heartbeat_at=heartbeat_at,
+                        run_log_size_bytes=int(stream_state["run_log_size_bytes"]),
+                        last_log_line=str(stream_state["last_log_line"] or stream_state["line_buffer"].strip()),
+                        inferred_latest_time=inferred_latest_time,
+                        inferred_n_field_snapshots=int(hdf5_cache["inferred_n_field_snapshots"]),
+                        inferred_n_probe_samples=int(hdf5_cache["inferred_n_probe_samples"]),
+                        field_h5_size_bytes=int(hdf5_cache["field_h5_size_bytes"]),
+                        probe_h5_size_bytes=int(hdf5_cache["probe_h5_size_bytes"]),
+                        last_progress_at=last_progress_at,
+                    )
+                    last_signature, last_progress_at, _ = advance_progress_state(
+                        last_signature,
+                        last_progress_at,
+                        candidate_heartbeat,
+                        heartbeat_at,
+                    )
+                    heartbeat_payload = build_heartbeat_payload(
+                        case_id=str(manifest_row["case_id"]),
+                        pid=process.pid,
+                        started_at=started_at,
+                        command=command_text,
+                        log_file=paths["log_file"],
+                        field_h5=paths["field_h5"],
+                        probe_h5=paths["probe_h5"],
+                        final_time_target=float(manifest_row["t_final"]),
+                        status="running",
+                        elapsed_wall_time_s=loop_now - start_monotonic,
+                        last_heartbeat_at=heartbeat_at,
+                        run_log_size_bytes=int(stream_state["run_log_size_bytes"]),
+                        last_log_line=str(stream_state["last_log_line"] or stream_state["line_buffer"].strip()),
+                        inferred_latest_time=inferred_latest_time,
+                        inferred_n_field_snapshots=int(hdf5_cache["inferred_n_field_snapshots"]),
+                        inferred_n_probe_samples=int(hdf5_cache["inferred_n_probe_samples"]),
+                        field_h5_size_bytes=int(hdf5_cache["field_h5_size_bytes"]),
+                        probe_h5_size_bytes=int(hdf5_cache["probe_h5_size_bytes"]),
+                        last_progress_at=last_progress_at,
+                    )
+
+                    if max_runtime_s is not None and heartbeat_payload["elapsed_wall_time_s"] > max_runtime_s:
+                        final_status_override = "timeout"
+                        final_failure_reason = f"max_runtime_exceeded:{int(max_runtime_s)}s"
+                    elif stall_timeout_s > 0.0 and float(heartbeat_payload["progress_age_s"]) > stall_timeout_s:
+                        final_status_override = "stalled"
+                        final_failure_reason = f"no_progress_for:{int(stall_timeout_s)}s"
+
+                    if final_status_override is not None:
+                        heartbeat_payload["status"] = final_status_override
+                        heartbeat_payload["progress_active"] = False
+                        provisional_record = _build_runtime_status_record(
+                            manifest_row,
+                            experiment_dir,
+                            status=final_status_override,
+                            started_at=started_at,
+                            elapsed_wall_time_s=float(heartbeat_payload["elapsed_wall_time_s"]),
+                            exit_code=math.nan,
+                            completion_fraction=min(
+                                1.0,
+                                max(
+                                    0.0,
+                                    float(heartbeat_payload["inferred_latest_time"]) / max(float(manifest_row["t_final"]), 1.0e-12),
+                                ),
+                            )
+                            if math.isfinite(float(heartbeat_payload["inferred_latest_time"]))
+                            else 0.0,
+                            failure_reason=final_failure_reason,
+                            max_avg_abs_divb=float(stream_state["max_avg_abs_divb"]),
+                        )
+                        persist_status_record(paths["status_file"], provisional_record, experiment_dir)
+
+                    write_heartbeat_file(paths["heartbeat_file"], heartbeat_payload)
+                    if live_log:
+                        print(format_live_heartbeat_line(heartbeat_payload), flush=True)
+                    next_heartbeat_at = loop_now + heartbeat_interval_s
+
+                if final_status_override is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                        deadline = time.monotonic() + termination_grace_period_s
+                        while process.poll() is None and time.monotonic() < deadline:
+                            _drain_process_output(master_fd, log_handle, stream_state, drain_all=True)
+                            time.sleep(0.1)
+                        if process.poll() is None:
+                            process.kill()
+                    _drain_process_output(master_fd, log_handle, stream_state, drain_all=True)
+                    break
+
+                if process_returncode is not None:
+                    _drain_process_output(master_fd, log_handle, stream_state, drain_all=True)
+                    break
+    except KeyboardInterrupt:
+        keyboard_interrupt = True
+        final_status_override = "terminated"
+        final_failure_reason = "terminated_by_user_interrupt"
+        if process is not None and process.poll() is None:
+            process.terminate()
+            deadline = time.monotonic() + termination_grace_period_s
+            while process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if process.poll() is None:
+                process.kill()
+    finally:
+        if slave_fd != -1:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+    elapsed = time.monotonic() - start_monotonic
     finished_at = utc_now_iso()
+    returncode = process.wait() if process is not None else 130
+
+    if final_status_override is not None:
+        provisional_record = _build_runtime_status_record(
+            manifest_row,
+            experiment_dir,
+            status=final_status_override,
+            started_at=started_at,
+            elapsed_wall_time_s=elapsed,
+            exit_code=returncode,
+            completion_fraction=min(
+                1.0,
+                max(0.0, float(stream_state["latest_log_time"]) / max(float(manifest_row["t_final"]), 1.0e-12)),
+            )
+            if math.isfinite(float(stream_state["latest_log_time"]))
+            else 0.0,
+            failure_reason=final_failure_reason,
+            max_avg_abs_divb=float(stream_state["max_avg_abs_divb"]),
+            finished_at=finished_at,
+        )
+        persist_status_record(paths["status_file"], provisional_record, experiment_dir)
 
     completed_record = validate_run(
         manifest_row,
@@ -1273,7 +2010,7 @@ def execute_case_worker(repo_path: Path, experiment_dir: Path, manifest_row: Map
             "started_at": started_at,
             "finished_at": finished_at,
             "wall_time_s": elapsed,
-            "exit_code": completed.returncode,
+            "exit_code": returncode,
         },
     )
     if Path(completed_record["field_h5"]).exists() and Path(completed_record["probe_h5"]).exists():
@@ -1283,7 +2020,40 @@ def execute_case_worker(repo_path: Path, experiment_dir: Path, manifest_row: Map
             error_path = paths["run_dir"] / "plot_generation_error.txt"
             write_text_atomic(error_path, f"{type(exc).__name__}: {exc}\n")
             completed_record["plot_generation_error"] = str(error_path)
-    write_json_atomic(paths["status_file"], completed_record)
+    hdf5_cache = infer_partial_hdf5_progress(paths["field_h5"], paths["probe_h5"])
+    latest_time_candidates = [
+        float(stream_state["latest_log_time"]),
+        float(hdf5_cache.get("inferred_latest_time", math.nan)),
+        float(completed_record.get("final_time_reached", math.nan)),
+    ]
+    finite_latest = [value for value in latest_time_candidates if math.isfinite(value)]
+    final_inferred_latest_time = max(finite_latest) if finite_latest else math.nan
+    final_heartbeat = build_heartbeat_payload(
+        case_id=str(manifest_row["case_id"]),
+        pid=process.pid if process is not None else None,
+        started_at=started_at,
+        command=command_text,
+        log_file=paths["log_file"],
+        field_h5=paths["field_h5"],
+        probe_h5=paths["probe_h5"],
+        final_time_target=float(manifest_row["t_final"]),
+        status=str(completed_record["status"]),
+        elapsed_wall_time_s=elapsed,
+        last_heartbeat_at=finished_at,
+        run_log_size_bytes=int(stream_state["run_log_size_bytes"]),
+        last_log_line=str(stream_state["last_log_line"] or stream_state["line_buffer"].strip()),
+        inferred_latest_time=final_inferred_latest_time,
+        inferred_n_field_snapshots=int(hdf5_cache["inferred_n_field_snapshots"]),
+        inferred_n_probe_samples=int(hdf5_cache["inferred_n_probe_samples"]),
+        field_h5_size_bytes=int(hdf5_cache["field_h5_size_bytes"]),
+        probe_h5_size_bytes=int(hdf5_cache["probe_h5_size_bytes"]),
+        last_progress_at=last_progress_at,
+    )
+    final_heartbeat["progress_active"] = False
+    write_heartbeat_file(paths["heartbeat_file"], final_heartbeat)
+    persist_status_record(paths["status_file"], completed_record, experiment_dir)
+    if keyboard_interrupt:
+        raise KeyboardInterrupt
     return completed_record
 
 

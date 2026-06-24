@@ -35,7 +35,10 @@ def test_cme_surrogate_case_generates_probe_outputs(run_sim):
     assert probe_h5.exists(), f"Expected probe output alongside fields: {probe_h5}"
 
     with h5py.File(h5, "r") as fields:
+        domain = fields["domain_metadata"]
         wind = fields["wind_tunnel_metadata"]
+        assert float(np.asarray(domain["domain_min"]).reshape(-1)[0]) == -4.0
+        assert float(np.asarray(domain["domain_max"]).reshape(-1)[0]) == 4.0
         assert _read_text_scalar(wind["wind_case"]) == "cme_surrogate_v1"
         assert _read_text_scalar(wind["boundary_xlo"]) == "inflow"
         assert _read_text_scalar(wind["boundary_xhi"]) == "outflow"
@@ -58,3 +61,25 @@ def test_cme_surrogate_case_generates_probe_outputs(run_sim):
         assert np.allclose(sensor_x[0], [1.70, 1.85, 2.00, 2.15, 2.30], atol=1.0e-12)
         assert np.allclose(sensor_y[:, 0], [-0.30, -0.15, 0.00, 0.15, 0.30], atol=1.0e-12)
         assert float(np.max(tracer[:, 2, 2])) > 1.0e-3, "Central probe should detect the passing CME surrogate"
+
+
+def test_cme_surrogate_case_honors_runtime_override(run_sim):
+    h5 = run_sim(
+        problem_type=6,
+        N=48,
+        h5_name="cme_surrogate_t5_fields.h5",
+        timeout=240,
+        extra_args=["wind_case=cme_surrogate_v1", "probe_preset=cme_surrogate_v1", "wind_t_final=5.0"],
+    )
+    probe_h5 = h5.parent / "probes.h5"
+    assert probe_h5.exists(), f"Expected probe output alongside fields: {probe_h5}"
+
+    with h5py.File(h5, "r") as fields:
+        field_times = np.asarray(fields["time/sim_time"], dtype=np.float64)
+        wind = fields["wind_tunnel_metadata"]
+        assert np.isclose(field_times[-1], 5.0, atol=1.0e-8)
+        assert np.isclose(float(np.asarray(wind["final_time"]).reshape(-1)[0]), 5.0, atol=1.0e-8)
+
+    with h5py.File(probe_h5, "r") as probes:
+        probe_times = np.asarray(probes["time/sim_time"], dtype=np.float64)
+        assert np.isclose(probe_times[-1], 5.0, atol=1.0e-8)
