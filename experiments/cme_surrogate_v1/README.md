@@ -70,11 +70,11 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 ```
 
 ## Verified Pilot Outcome
-- Note: The configured CME-surrogate domain has since been expanded to `[-4,4]`, and the `chi` sweep has since been narrowed to `[2,5]` so the surrogate blobs are less dense. Refresh `pilot_results.csv` before using the checked-in pilot timing or production estimates for the next launch.
 - The pilot ran `12` total simulations: four named cases at resolutions `160`, `192`, and `256`.
 - `passes_pilot_criteria` totals were `0/4` at `160`, `0/4` at `192`, and `4/4` at `256`.
-- Mean wall times were about `25.30 s` at `160`, `44.80 s` at `192`, and `110.83 s` at `256`.
-- The verified estimated production runtime at `8` concurrent jobs is `14117.34 s` or about `3.92 h`.
+- Mean wall times were about `19.64 s` at `160`, `35.23 s` at `192`, and `86.07 s` at `256`.
+- The `slow_low_chi_strong_field` pilot remained numerically stable at all three resolutions but never crossed the center probe threshold, so its run-local `quality_pass` flag stayed false.
+- The verified estimated production runtime is about `88135.48 s` / `24.48 h` at `--jobs 1`, or `44067.74 s` / `12.24 h` at `--jobs 2`.
 
 ## Verified Smoke Status
 - The bounded acceptance subset completed `5` cases: `case_000000`, `case_000001`, `case_000002`, `case_000003`, and `case_000018`.

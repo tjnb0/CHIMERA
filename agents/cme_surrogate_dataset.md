@@ -1,6 +1,6 @@
 # CME Surrogate Dataset
 
-This document records the first-version CME-surrogate dataset workflow that was verified in this workspace on 2026-06-23.
+This document records the first-version CME-surrogate dataset workflow that was verified in this workspace on 2026-06-24.
 
 ## Scope
 - `Verified`: The solver case is a controlled MHD surrogate, not a realistic CME model.
@@ -119,11 +119,12 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 - `Verified`: On this laptop, safe production defaults are `--jobs 1` and at most `--jobs 2`. The runner warns when `--jobs` exceeds `4` or the detected physical-core count because CHIMERA can be CPU- and memory-heavy.
 
 ## Pilot And Smoke Results
-- Note: The configured CME-surrogate domain has since been expanded to `[-4,4]`, and the `chi` sweep has since been narrowed to `[2,5]` to avoid overly dense blobs. Regenerate design artifacts and rerun the pilot before trusting the checked-in pilot timing or production estimates for the next launch.
 - `Verified`: The pilot suite ran `12` cases: four named scenarios at resolutions `160`, `192`, and `256`.
 - `Verified`: `passes_pilot_criteria` counts by resolution were `160 -> 0/4`, `192 -> 0/4`, `256 -> 4/4`, so `production_resolution=256`.
-- `Verified`: Mean pilot wall times were approximately `25.30 s` at `160`, `44.80 s` at `192`, and `110.83 s` at `256`.
-- `Verified`: `--estimate-only --jobs 8` reported `estimated_wall_time_s=14117.341288968375` and `estimated_wall_time_h=3.921483691380104` for the full `1024`-case manifest.
+- `Verified`: Mean pilot wall times were approximately `19.64 s` at `160`, `35.23 s` at `192`, and `86.07 s` at `256`.
+- `Verified`: The `slow_low_chi_strong_field` pilot completed cleanly at all three resolutions but never crossed the center probe threshold, so its per-run `quality_pass` flag remained false even though the solver stayed stable.
+- `Verified`: `--estimate-only --jobs 1` reported `estimated_wall_time_s=88135.48293352127` and `estimated_wall_time_h=24.482078592644797` for the full `1024`-case manifest.
+- `Verified`: `--estimate-only --jobs 2` reported `estimated_wall_time_s=44067.741466760635` and `estimated_wall_time_h=12.241039296322398` for the full `1024`-case manifest.
 - `Verified`: The bounded smoke subset currently contains five completed cases:
   `case_000000`, `case_000001`, `case_000002`, `case_000003`, and `case_000018`.
 - `Verified`: Their wall times ranged from about `105.66 s` to `128.48 s`, and all five passed the built-in quality checks.
