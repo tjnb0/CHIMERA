@@ -2,7 +2,7 @@ experiment_name: cme_surrogate_v1
 problem_type: 6
 wind_case: cme_surrogate_v1
 probe_preset: cme_surrogate_v1
-production_cases: 1024
+production_cases: 512
 sampling:
   method: scrambled_sobol
   seed: 20260622
@@ -11,14 +11,14 @@ fixed:
   gamma: 1.6666666666666667
   rho_w: 1.0
   p_w: 1.0
-  domain_min: -4.0
-  domain_max: 4.0
+  domain_min: -5.0
+  domain_max: 5.0
   R0: 0.3
   interface_width: 0.06
   x_cme0: -2.0
   x_sensor_center: 2.0
   y_sensor_center: 0.0
-  t_final: 6.0
+  t_final: 10.0
   Nt: 768
 parameter_ranges:
   U_sw:
@@ -72,6 +72,8 @@ pilot:
   - 4.0
   - 5.0
   - 6.0
+  - 8.0
+  - 10.0
 quality_thresholds:
   central_probe_threshold: 0.001
   tracer_mass_closure_tolerance: 1.0e-06

@@ -37,8 +37,8 @@ def test_cme_surrogate_case_generates_probe_outputs(run_sim):
     with h5py.File(h5, "r") as fields:
         domain = fields["domain_metadata"]
         wind = fields["wind_tunnel_metadata"]
-        assert float(np.asarray(domain["domain_min"]).reshape(-1)[0]) == -4.0
-        assert float(np.asarray(domain["domain_max"]).reshape(-1)[0]) == 4.0
+        assert float(np.asarray(domain["domain_min"]).reshape(-1)[0]) == -5.0
+        assert float(np.asarray(domain["domain_max"]).reshape(-1)[0]) == 5.0
         assert _read_text_scalar(wind["wind_case"]) == "cme_surrogate_v1"
         assert _read_text_scalar(wind["boundary_xlo"]) == "inflow"
         assert _read_text_scalar(wind["boundary_xhi"]) == "outflow"
@@ -56,7 +56,7 @@ def test_cme_surrogate_case_generates_probe_outputs(run_sim):
         sensor_y = np.asarray(probes["sensor_y"], dtype=np.float64)
 
         assert times[0] == 0.0
-        assert times[-1] >= 6.0 - 1.0e-8
+        assert times[-1] >= 10.0 - 1.0e-8
         assert tracer.shape[1:] == (5, 5)
         assert np.allclose(sensor_x[0], [1.70, 1.85, 2.00, 2.15, 2.30], atol=1.0e-12)
         assert np.allclose(sensor_y[:, 0], [-0.30, -0.15, 0.00, 0.15, 0.30], atol=1.0e-12)

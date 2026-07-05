@@ -6,7 +6,7 @@ This directory stores the reproducible design artifacts for the first-version CM
 - `design.yaml`: authoritative experiment configuration.
 - `pilot_cases.csv`: four named pilot scenarios across the tested resolutions.
 - `pilot_results.csv`: verified pilot outcomes used to choose the production resolution.
-- `manifest.csv`: the full `1024`-case Sobol design.
+- `manifest.csv`: the full `512`-case Sobol design.
 - `derived_parameters.csv`: derived physical and diagnostic columns for each case.
 - No split-membership file is generated in this version; the manifest uses a single compatibility label, `split=all`.
 
@@ -14,9 +14,10 @@ This directory stores the reproducible design artifacts for the first-version CM
 - `problem_type=6`
 - `wind_case=cme_surrogate_v1`
 - `probe_preset=cme_surrogate_v1`
-- configured domain: `x,y in [-4,4]`
-- `production_cases=1024`
+- configured domain: `x,y in [-5,5]`
+- `production_cases=512`
 - `production_resolution=256`
+- `t_final=10.0`
 - `Nt=768`
 - `chi in [2.0, 5.0]`
 - cohort label: `all`
@@ -45,6 +46,7 @@ Run or resume bounded subsets:
 ```bash
 OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --limit 4 --jobs 1 --live-log
 OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --case-id case_000018 --jobs 1 --live-log
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --jobs 1 --live-log --delete-field-h5-after-postprocess
 ```
 
 Inspect active work, refresh status, verify outputs, and rerun interrupted work:
@@ -70,11 +72,15 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 ```
 
 ## Verified Pilot Outcome
+- Note: The checked-in `pilot_results.csv` reflects the earlier `[-4,4]`, `t_final=6.0` configuration and should be refreshed again before using its timing numbers for a new `[-5,5]`, `t_final=10.0` launch.
 - The pilot ran `12` total simulations: four named cases at resolutions `160`, `192`, and `256`.
 - `passes_pilot_criteria` totals were `0/4` at `160`, `0/4` at `192`, and `4/4` at `256`.
 - Mean wall times were about `19.64 s` at `160`, `35.23 s` at `192`, and `86.07 s` at `256`.
 - The `slow_low_chi_strong_field` pilot remained numerically stable at all three resolutions but never crossed the center probe threshold, so its run-local `quality_pass` flag stayed false.
-- The verified estimated production runtime is about `88135.48 s` / `24.48 h` at `--jobs 1`, or `44067.74 s` / `12.24 h` at `--jobs 2`.
+- The currently checked-in runtime estimates also belong to that earlier `[-4,4]`, `t_final=6.0` pilot and should be recomputed after the next pilot refresh.
+
+## Current Restart Note
+- The interrupted production run in `outputs/cme_surrogate_v1_prod512_delete_fields_20260704` was launched with the older `t_final=6.0` manifest. Do not resume it after regenerating the `t_final=10.0` design; start the next production run in a fresh experiment directory.
 
 ## Verified Smoke Status
 - The bounded acceptance subset completed `5` cases: `case_000000`, `case_000001`, `case_000002`, `case_000003`, and `case_000018`.
@@ -83,9 +89,12 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 - The current smoke status summary is stored under `outputs/cme_surrogate_v1/status_summary.json` and `outputs/cme_surrogate_v1/experiment_summary.json`.
 
 ## Verified Run Artifacts
-- Completed run directories now contain `fields.h5`, `probes.h5`, `status.json`, `field_evolution.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json`.
+- Completed run directories now contain `fields.h5`, `probes.h5`, `status.json`, `field_evolution.png`, `field_evolution_magnetic_vectors.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json`.
+- `field_evolution.png` now shows four scalar rows across the sampled times: `rho`, `cme_fraction`, `Vx`, and `|B|`.
+- `field_evolution_magnetic_vectors.png` overlays the magnetic-field vectors on `rho`, `cme_fraction`, and `|B|` so the field geometry is visible alongside the scalar evolution.
 - `probe_signals.png` now plots individual sensor traces for each channel instead of only plotting a mean/range summary.
 - `scripts/run_cme_surrogate_ensemble.py --verify` backfills those plot artifacts for older completed runs if they are missing.
+- By default the runner keeps `fields.h5`. If `--delete-field-h5-after-postprocess` is used, it validates and plots first, then deletes `fields.h5` to save disk while keeping the run marked completed.
 
 ## Monitoring And Recovery
 - Every active case writes `runs/<case_id>/heartbeat.json` while CHIMERA is running.

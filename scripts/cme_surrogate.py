@@ -31,8 +31,8 @@ PROBLEM_TYPE = 6
 WIND_CASE = "cme_surrogate_v1"
 PROBE_PRESET = "cme_surrogate_v1"
 COHORT_LABEL = "all"
-CME_SURROGATE_DOMAIN_MIN = -4.0
-CME_SURROGATE_DOMAIN_MAX = 4.0
+CME_SURROGATE_DOMAIN_MIN = -5.0
+CME_SURROGATE_DOMAIN_MAX = 5.0
 DIVB_PATTERN = re.compile(r"avg\(\|divB\|\)\s*=\s*([0-9.E+-]+)")
 PROGRESS_TIME_PATTERN = re.compile(r"t\s*=\s*([0-9.E+-]+)\s*,\s*avg\(\|divB\|\)")
 DATASET_SIGNAL_ORDER = ["rho", "P", "Vx", "Vy", "Bx", "By", "cme_fraction"]
@@ -57,6 +57,15 @@ DEFAULT_HEARTBEAT_INTERVAL_S = 60.0
 DEFAULT_HDF5_CHECK_INTERVAL_S = 300.0
 DEFAULT_STALL_TIMEOUT_S = 1800.0
 DEFAULT_TERMINATION_GRACE_PERIOD_S = 10.0
+FIELD_SUMMARY_KEYS = (
+    "n_field_snapshots",
+    "final_time_reached",
+    "min_rho",
+    "min_pressure",
+    "min_cme_fraction",
+    "max_cme_fraction",
+    "tracer_mass_closure_error",
+)
 MANIFEST_COLUMNS = [
     "case_id",
     "seed",
@@ -149,7 +158,7 @@ DEFAULT_DESIGN_CONFIG: dict[str, Any] = {
     "problem_type": PROBLEM_TYPE,
     "wind_case": WIND_CASE,
     "probe_preset": PROBE_PRESET,
-    "production_cases": 1024,
+    "production_cases": 512,
     "sampling": {
         "method": "scrambled_sobol",
         "seed": 20260622,
@@ -166,7 +175,7 @@ DEFAULT_DESIGN_CONFIG: dict[str, Any] = {
         "x_cme0": -2.0,
         "x_sensor_center": 2.0,
         "y_sensor_center": 0.0,
-        "t_final": 6.0,
+        "t_final": 10.0,
         "Nt": 768,
     },
     "parameter_ranges": {
@@ -184,7 +193,7 @@ DEFAULT_DESIGN_CONFIG: dict[str, Any] = {
             {"case_label": "fast_high_chi_weak_field", "U_sw": 0.8, "DeltaU": 1.2, "chi": 5.0, "beta_w": 8.0, "impact_parameter_b": 0.0},
             {"case_label": "large_impact_parameter", "U_sw": 0.6, "DeltaU": 0.9, "chi": 3.0, "beta_w": 2.0, "impact_parameter_b": 0.5},
         ],
-        "comparison_times": [2.0, 3.0, 4.0, 5.0, 6.0],
+        "comparison_times": [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0],
     },
     "quality_thresholds": {
         "central_probe_threshold": 1.0e-3,
@@ -758,6 +767,14 @@ def build_pending_record(row: Mapping[str, Any], experiment_dir: Path) -> dict[s
     }
 
 
+def _retained_field_summary_is_complete(record: Mapping[str, Any]) -> bool:
+    for key in FIELD_SUMMARY_KEYS:
+        value = record.get(key, math.nan)
+        if not pd.notna(value):
+            return False
+    return True
+
+
 def initialize_run_index(manifest_df: pd.DataFrame, experiment_dir: Path) -> pd.DataFrame:
     records = [build_pending_record(row, experiment_dir) for row in manifest_df.to_dict(orient="records")]
     run_index = pd.DataFrame(records, columns=RUN_INDEX_COLUMNS)
@@ -1018,67 +1035,254 @@ def _select_snapshot_indices(n_snapshots: int, n_samples: int = 4) -> list[int]:
     return unique
 
 
-def plot_field_evolution(field_path: Path, output_path: Path) -> list[float]:
-    plt = _import_pyplot()
+def _field_snapshot_extent(domain: Mapping[str, float]) -> tuple[float, float, float, float]:
+    return (
+        domain["domain_min"],
+        domain["domain_max"],
+        domain["domain_min"],
+        domain["domain_max"],
+    )
 
+
+def _load_field_plot_frames(field_path: Path) -> tuple[list[float], tuple[float, float, float, float], list[dict[str, np.ndarray]]]:
     with h5py.File(field_path, "r") as handle:
         times = np.asarray(handle["time/sim_time"], dtype=np.float64)
         rho_keys = snapshot_keys(handle["rho"])
         cme_keys = snapshot_keys(handle["cme_fraction"])
+        vx_keys = snapshot_keys(handle["Vx"])
+        bx_keys = snapshot_keys(handle["Bx"])
+        by_keys = snapshot_keys(handle["By"])
         sample_indices = _select_snapshot_indices(len(times))
         domain = _read_domain_metadata(handle)
-        extent = (
-            domain["domain_min"],
-            domain["domain_max"],
-            domain["domain_min"],
-            domain["domain_max"],
-        )
+        extent = _field_snapshot_extent(domain)
 
         sampled_times: list[float] = []
-        rho_frames: list[np.ndarray] = []
-        cme_frames: list[np.ndarray] = []
+        frames: list[dict[str, np.ndarray]] = []
         for index in sample_indices:
             sampled_times.append(float(times[index]))
-            rho_frames.append(np.asarray(handle["rho"][rho_keys[index]], dtype=np.float64))
-            cme_frames.append(np.asarray(handle["cme_fraction"][cme_keys[index]], dtype=np.float64))
+            bx = np.asarray(handle["Bx"][bx_keys[index]], dtype=np.float64)
+            by = np.asarray(handle["By"][by_keys[index]], dtype=np.float64)
+            frames.append(
+                {
+                    "rho": np.asarray(handle["rho"][rho_keys[index]], dtype=np.float64),
+                    "cme_fraction": np.asarray(handle["cme_fraction"][cme_keys[index]], dtype=np.float64),
+                    "Vx": np.asarray(handle["Vx"][vx_keys[index]], dtype=np.float64),
+                    "Bx": bx,
+                    "By": by,
+                    "bmag": np.sqrt(bx * bx + by * by),
+                }
+            )
 
+    return sampled_times, extent, frames
+
+
+def _field_panel_limits(frames: list[dict[str, np.ndarray]], field_name: str) -> tuple[float, float]:
+    vmin = min(float(frame[field_name].min()) for frame in frames)
+    vmax = max(float(frame[field_name].max()) for frame in frames)
+    if math.isclose(vmin, vmax):
+        pad = max(1.0e-9, abs(vmin) * 1.0e-6, 1.0e-6)
+        return vmin - pad, vmax + pad
+    return vmin, vmax
+
+
+def _field_vector_stride(shape: tuple[int, int], approx_vectors: int = 14) -> int:
+    return max(1, int(math.ceil(max(shape) / float(max(1, approx_vectors)))))
+
+
+def _field_vector_samples(
+    extent: tuple[float, float, float, float],
+    bx: np.ndarray,
+    by: np.ndarray,
+    stride: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    xmin, xmax, ymin, ymax = extent
+    ny, nx = bx.shape
+    x = np.linspace(xmin, xmax, nx, dtype=np.float64)
+    y = np.linspace(ymin, ymax, ny, dtype=np.float64)
+    xs = x[::stride]
+    ys = y[::stride]
+    Xs, Ys = np.meshgrid(xs, ys)
+    U = bx[::stride, ::stride]
+    V = by[::stride, ::stride]
+    return Xs, Ys, U, V
+
+
+def _field_quiver_scale(
+    frames: list[dict[str, np.ndarray]],
+    extent: tuple[float, float, float, float],
+    stride: int,
+    mode: str,
+) -> tuple[float, float]:
+    max_mag = 0.0
+    for frame in frames:
+        _, _, U, V = _field_vector_samples(extent, frame["Bx"], frame["By"], stride)
+        mag = np.sqrt(U * U + V * V)
+        if mode == "direction":
+            mag = np.where(mag > 0.0, 1.0, 0.0)
+        max_mag = max(max_mag, float(np.nanmax(mag)))
+    domain_length = max(extent[1] - extent[0], extent[3] - extent[2], 1.0)
+    if max_mag <= 0.0:
+        return 1.0, 0.0
+    return max_mag / (0.18 * domain_length), max_mag
+
+
+def _draw_field_quiver(
+    axis,
+    extent: tuple[float, float, float, float],
+    bx: np.ndarray,
+    by: np.ndarray,
+    stride: int,
+    scale: float,
+    *,
+    mode: str,
+    color: str = "white",
+):
+    Xs, Ys, U, V = _field_vector_samples(extent, bx, by, stride)
+    mag = np.sqrt(U * U + V * V)
+    if mode == "direction":
+        nz = mag > 0.0
+        U = np.where(nz, U / mag, 0.0)
+        V = np.where(nz, V / mag, 0.0)
+    if not np.any(mag > 0.0):
+        return None
+    return axis.quiver(
+        Xs,
+        Ys,
+        U,
+        V,
+        angles="xy",
+        scale_units="xy",
+        scale=scale,
+        color=color,
+        width=0.003,
+        alpha=0.88,
+    )
+
+
+def _place_field_quiver_key(axis, quiver, mode: str, vector_ref: float, color: str = "white") -> None:
+    if quiver is None:
+        return
+    label = f"|B|={vector_ref:.2f}" if mode == "magnitude" else "direction only"
+    axis.quiverkey(
+        quiver,
+        0.60,
+        0.08,
+        max(vector_ref, 1.0e-12),
+        label,
+        labelpos="E",
+        coordinates="axes",
+        labelcolor=color,
+    )
+
+
+def _render_field_scalar_panels(
+    plt,
+    sampled_times: list[float],
+    extent: tuple[float, float, float, float],
+    frames: list[dict[str, np.ndarray]],
+    output_path: Path,
+) -> None:
+    panel_specs = [
+        ("rho", "rho", "magma", None),
+        ("cme_fraction", "cme_fraction", "viridis", (0.0, 1.0)),
+        ("Vx", "Vx", "coolwarm", None),
+        ("|B|", "bmag", "cividis", None),
+    ]
     ncols = len(sampled_times)
-    fig, axes = plt.subplots(2, ncols, figsize=(4.0 * ncols, 7.2), constrained_layout=True, squeeze=False)
-    rho_vmin = min(float(frame.min()) for frame in rho_frames)
-    rho_vmax = max(float(frame.max()) for frame in rho_frames)
-    im_rho = None
-    im_cme = None
-    for col, sample_time in enumerate(sampled_times):
-        im_rho = axes[0, col].imshow(
-            rho_frames[col],
-            origin="lower",
-            extent=extent,
-            aspect="equal",
-            cmap="magma",
-            vmin=rho_vmin,
-            vmax=rho_vmax,
-        )
-        axes[0, col].set_title(f"rho, t={sample_time:.2f}")
-        axes[0, col].set_xlabel("x")
-        axes[0, col].set_ylabel("y")
+    fig, axes = plt.subplots(len(panel_specs), ncols, figsize=(4.0 * ncols, 12.6), constrained_layout=True, squeeze=False)
+    images = []
+    for row_idx, (label, field_name, cmap, fixed_limits) in enumerate(panel_specs):
+        vmin, vmax = fixed_limits if fixed_limits is not None else _field_panel_limits(frames, field_name)
+        image = None
+        for col_idx, sample_time in enumerate(sampled_times):
+            image = axes[row_idx, col_idx].imshow(
+                frames[col_idx][field_name],
+                origin="lower",
+                extent=extent,
+                aspect="equal",
+                cmap=cmap,
+                vmin=vmin,
+                vmax=vmax,
+            )
+            axes[row_idx, col_idx].set_title(f"{label}, t={sample_time:.2f}")
+            axes[row_idx, col_idx].set_xlabel("x")
+            axes[row_idx, col_idx].set_ylabel("y")
+        images.append((image, label))
 
-        im_cme = axes[1, col].imshow(
-            cme_frames[col],
-            origin="lower",
-            extent=extent,
-            aspect="equal",
-            cmap="viridis",
-            vmin=0.0,
-            vmax=1.0,
-        )
-        axes[1, col].set_title(f"cme_fraction, t={sample_time:.2f}")
-        axes[1, col].set_xlabel("x")
-        axes[1, col].set_ylabel("y")
-
-    fig.colorbar(im_rho, ax=axes[0, :], shrink=0.92, label="rho")
-    fig.colorbar(im_cme, ax=axes[1, :], shrink=0.92, label="cme_fraction")
+    for row_idx, (image, label) in enumerate(images):
+        fig.colorbar(image, ax=axes[row_idx, :], shrink=0.92, label=label)
     fig.savefig(output_path, dpi=180)
     plt.close(fig)
+
+
+def _render_field_vector_panels(
+    plt,
+    sampled_times: list[float],
+    extent: tuple[float, float, float, float],
+    frames: list[dict[str, np.ndarray]],
+    output_path: Path,
+) -> None:
+    stride = _field_vector_stride(frames[0]["Bx"].shape)
+    direction_scale, _ = _field_quiver_scale(frames, extent, stride, "direction")
+    magnitude_scale, magnitude_ref = _field_quiver_scale(frames, extent, stride, "magnitude")
+    panel_specs = [
+        ("rho", "rho", "magma", "direction", None),
+        ("cme_fraction", "cme_fraction", "viridis", "direction", (0.0, 1.0)),
+        ("|B|", "bmag", "cividis", "magnitude", None),
+    ]
+    ncols = len(sampled_times)
+    fig, axes = plt.subplots(len(panel_specs), ncols, figsize=(4.0 * ncols, 10.4), constrained_layout=True, squeeze=False)
+    images = []
+    for row_idx, (label, field_name, cmap, mode, fixed_limits) in enumerate(panel_specs):
+        vmin, vmax = fixed_limits if fixed_limits is not None else _field_panel_limits(frames, field_name)
+        image = None
+        for col_idx, sample_time in enumerate(sampled_times):
+            image = axes[row_idx, col_idx].imshow(
+                frames[col_idx][field_name],
+                origin="lower",
+                extent=extent,
+                aspect="equal",
+                cmap=cmap,
+                vmin=vmin,
+                vmax=vmax,
+            )
+            quiver = _draw_field_quiver(
+                axes[row_idx, col_idx],
+                extent,
+                frames[col_idx]["Bx"],
+                frames[col_idx]["By"],
+                stride,
+                direction_scale if mode == "direction" else magnitude_scale,
+                mode=mode,
+            )
+            if col_idx == 0:
+                _place_field_quiver_key(
+                    axes[row_idx, col_idx],
+                    quiver,
+                    mode,
+                    1.0 if mode == "direction" else magnitude_ref,
+                )
+            axes[row_idx, col_idx].set_title(f"{label} + B, t={sample_time:.2f}")
+            axes[row_idx, col_idx].set_xlabel("x")
+            axes[row_idx, col_idx].set_ylabel("y")
+        images.append((image, label))
+
+    for row_idx, (image, label) in enumerate(images):
+        fig.colorbar(image, ax=axes[row_idx, :], shrink=0.92, label=label)
+    fig.savefig(output_path, dpi=180)
+    plt.close(fig)
+
+
+def plot_field_evolution(
+    field_path: Path,
+    output_path: Path,
+    magnetic_overlay_output_path: Path | None = None,
+) -> list[float]:
+    plt = _import_pyplot()
+    sampled_times, extent, frames = _load_field_plot_frames(field_path)
+    _render_field_scalar_panels(plt, sampled_times, extent, frames, output_path)
+    if magnetic_overlay_output_path is not None:
+        _render_field_vector_panels(plt, sampled_times, extent, frames, magnetic_overlay_output_path)
     return sampled_times
 
 
@@ -1200,9 +1404,10 @@ def generate_case_visualizations(run_record: Mapping[str, Any]) -> dict[str, Any
     arrival_time = float(run_record.get("central_probe_arrival_time", math.nan))
 
     field_plot = run_dir / "field_evolution.png"
+    field_vector_plot = run_dir / "field_evolution_magnetic_vectors.png"
     probe_plot = run_dir / "probe_signals.png"
     peak_plot = run_dir / "probe_peak_maps.png"
-    sampled_times = plot_field_evolution(field_path, field_plot)
+    sampled_times = plot_field_evolution(field_path, field_plot, field_vector_plot)
     plot_probe_signals(probe, probe_plot, arrival_time)
     plot_probe_peak_maps(probe, peak_plot)
 
@@ -1211,6 +1416,7 @@ def generate_case_visualizations(run_record: Mapping[str, Any]) -> dict[str, Any
         "field_snapshot_times": sampled_times,
         "plot_files": {
             "field_evolution": str(field_plot),
+            "field_evolution_magnetic_vectors": str(field_vector_plot),
             "probe_signals": str(probe_plot),
             "probe_peak_maps": str(peak_plot),
         },
@@ -1239,9 +1445,10 @@ def backfill_case_visualizations(
     run_dir = field_path.parent
     manifest_path = run_dir / "plot_manifest.json"
     field_plot = run_dir / "field_evolution.png"
+    field_vector_plot = run_dir / "field_evolution_magnetic_vectors.png"
     probe_plot = run_dir / "probe_signals.png"
     peak_plot = run_dir / "probe_peak_maps.png"
-    expected_plots = [field_plot, probe_plot, peak_plot]
+    expected_plots = [field_plot, field_vector_plot, probe_plot, peak_plot]
 
     if manifest_path.exists() and all(path.exists() and path.stat().st_size > 0 for path in expected_plots):
         return record
@@ -1368,7 +1575,15 @@ def validate_run(
         record["failure_reason"] = "" if record["status"] == "pending" else "missing_outputs"
         return record
 
-    if not field_exists or not probe_exists:
+    field_deleted_after_postprocess = bool(existing_status.get("field_h5_deleted_after_postprocess", False))
+
+    if not field_exists and probe_exists and field_deleted_after_postprocess and prior_status == "completed":
+        if not _retained_field_summary_is_complete(record):
+            record["status"] = "corrupted"
+            record["quality_pass"] = False
+            record["failure_reason"] = "missing_retained_field_summary"
+            return record
+    elif not field_exists or not probe_exists:
         if prior_status in MONITOR_FAILURE_STATUSES:
             record["status"] = prior_status
             record["quality_pass"] = False
@@ -1383,17 +1598,20 @@ def validate_run(
         record["failure_reason"] = "missing_fields_or_probes"
         return record
 
-    try:
-        field_summary = summarize_field_file(Path(record["field_h5"]))
-    except Exception as exc:  # noqa: BLE001
-        if prior_status in MONITOR_FAILURE_STATUSES:
-            record["status"] = prior_status
-            record["quality_pass"] = False
-            record["failure_reason"] = record["failure_reason"] or f"partial_field_output: {exc}"
+    if field_exists:
+        try:
+            field_summary = summarize_field_file(Path(record["field_h5"]))
+        except Exception as exc:  # noqa: BLE001
+            if prior_status in MONITOR_FAILURE_STATUSES:
+                record["status"] = prior_status
+                record["quality_pass"] = False
+                record["failure_reason"] = record["failure_reason"] or f"partial_field_output: {exc}"
+                return record
+            record["status"] = "corrupted"
+            record["failure_reason"] = f"field_validation_failed: {exc}"
             return record
-        record["status"] = "corrupted"
-        record["failure_reason"] = f"field_validation_failed: {exc}"
-        return record
+    else:
+        field_summary = {key: record[key] for key in FIELD_SUMMARY_KEYS}
 
     try:
         probe_summary = summarize_probe_file(Path(record["probe_h5"]), float(DEFAULT_DESIGN_CONFIG["quality_thresholds"]["central_probe_threshold"]))
@@ -1748,6 +1966,7 @@ def execute_case_worker(
     max_runtime_s = monitor_options.get("max_runtime_s")
     max_runtime_s = None if max_runtime_s in (None, "", 0, 0.0) else max(float(max_runtime_s), 0.0)
     live_log = bool(monitor_options.get("live_log", False))
+    delete_field_h5_after_postprocess = bool(monitor_options.get("delete_field_h5_after_postprocess", False))
     termination_grace_period_s = max(
         float(monitor_options.get("termination_grace_period_s", DEFAULT_TERMINATION_GRACE_PERIOD_S)),
         1.0,
@@ -2020,6 +2239,21 @@ def execute_case_worker(
             error_path = paths["run_dir"] / "plot_generation_error.txt"
             write_text_atomic(error_path, f"{type(exc).__name__}: {exc}\n")
             completed_record["plot_generation_error"] = str(error_path)
+    if (
+        delete_field_h5_after_postprocess
+        and completed_record["status"] == "completed"
+        and "plot_generation_error" not in completed_record
+        and Path(completed_record["field_h5"]).exists()
+    ):
+        field_path = Path(completed_record["field_h5"])
+        completed_record["field_h5_retained"] = False
+        completed_record["field_h5_deleted_after_postprocess"] = True
+        completed_record["field_h5_deleted_at"] = finished_at
+        completed_record["field_h5_size_bytes_before_deletion"] = field_path.stat().st_size
+        field_path.unlink()
+    elif Path(completed_record["field_h5"]).exists():
+        completed_record["field_h5_retained"] = True
+        completed_record["field_h5_deleted_after_postprocess"] = False
     hdf5_cache = infer_partial_hdf5_progress(paths["field_h5"], paths["probe_h5"])
     latest_time_candidates = [
         float(stream_state["latest_log_time"]),

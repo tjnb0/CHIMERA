@@ -303,12 +303,12 @@ contains
     subroutine configure_cme_surrogate_case()
         real(8), parameter :: rho_w = 1.0d0
         real(8), parameter :: pth_w = 1.0d0
-        real(8), parameter :: domain_min0 = -4.0d0
-        real(8), parameter :: domain_max0 = 4.0d0
+        real(8), parameter :: domain_min0 = -5.0d0
+        real(8), parameter :: domain_max0 = 5.0d0
         real(8), parameter :: x_cme0 = -2.0d0
         real(8), parameter :: radius0 = 0.30d0
         real(8), parameter :: interface_width0 = 0.06d0
-        real(8), parameter :: t_final0 = 6.0d0
+        real(8), parameter :: t_final0 = 10.0d0
         real(8) :: u_sw, delta_u, chi, beta_w, impact_b, u_cme, bmag, t_final_case
 
         u_sw = merge(cme_surrogate_u_sw, 0.6d0, cme_surrogate_u_sw > 0.0d0)

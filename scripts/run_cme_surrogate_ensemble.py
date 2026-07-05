@@ -77,6 +77,7 @@ def main() -> None:
     parser.add_argument("--verify", action="store_true", help="Validate existing outputs and repair run_index.csv")
     parser.add_argument("--new-run", action="store_true", help="Require a new or empty experiment directory, create pending run_index.csv, and begin execution")
     parser.add_argument("--live-log", action="store_true", help="Print concise periodic monitor lines while each case runs")
+    parser.add_argument("--delete-field-h5-after-postprocess", action="store_true", help="Delete fields.h5 after successful validation and plot generation to save disk space")
     parser.add_argument("--heartbeat-interval", type=float, default=cme_surrogate.DEFAULT_HEARTBEAT_INTERVAL_S, help="Seconds between heartbeat.json updates and live monitor lines")
     parser.add_argument("--hdf5-check-interval", type=float, default=cme_surrogate.DEFAULT_HDF5_CHECK_INTERVAL_S, help="Seconds between lightweight HDF5 progress inspections")
     parser.add_argument("--stall-timeout", type=float, default=cme_surrogate.DEFAULT_STALL_TIMEOUT_S, help="Mark a case stalled after this many seconds with no log/HDF5 progress")
@@ -180,6 +181,7 @@ def main() -> None:
 
     monitor_options = {
         "live_log": args.live_log,
+        "delete_field_h5_after_postprocess": args.delete_field_h5_after_postprocess,
         "heartbeat_interval_s": float(args.heartbeat_interval),
         "hdf5_check_interval_s": float(args.hdf5_check_interval),
         "stall_timeout_s": float(args.stall_timeout),

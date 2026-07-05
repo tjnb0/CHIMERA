@@ -21,9 +21,17 @@ def _config_with_resolution(resolution=192, nt=768):
     return config
 
 
-def _write_fake_probe_h5(path: Path, offset: float) -> None:
+def _sample_time_axis(final_time: float = 10.0) -> np.ndarray:
+    return np.array([0.0, 0.5 * final_time, final_time], dtype=np.float64)
+
+
+def _completion_log_line(final_time: float) -> str:
+    return f" 100%:  t =  {final_time:0.3f}  , avg(|divB|) =  2.5000E-03\n"
+
+
+def _write_fake_probe_h5(path: Path, offset: float, final_time: float = 10.0) -> None:
     sensor_x, sensor_y = cme_surrogate.sensor_layout(0.30)
-    time_axis = np.array([0.0, 3.0, 6.0], dtype=np.float64)
+    time_axis = _sample_time_axis(final_time)
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as handle:
         handle.create_group("time")
@@ -51,8 +59,8 @@ def _write_fake_probe_h5(path: Path, offset: float) -> None:
             handle["signals"].create_dataset(name, data=values)
 
 
-def _write_fake_field_h5(path: Path) -> None:
-    time_axis = np.array([0.0, 3.0, 6.0], dtype=np.float64)
+def _write_fake_field_h5(path: Path, final_time: float = 10.0) -> None:
+    time_axis = _sample_time_axis(final_time)
     rho0 = np.ones((8, 8), dtype=np.float64)
     rho1 = 1.0 + 0.4 * np.exp(-(((np.arange(8)[:, None] - 4.0) ** 2 + (np.arange(8)[None, :] - 4.0) ** 2) / 4.0))
     rho2 = 1.0 + 0.2 * np.exp(-(((np.arange(8)[:, None] - 6.0) ** 2 + (np.arange(8)[None, :] - 4.0) ** 2) / 4.0))
@@ -108,14 +116,14 @@ def test_manifest_generation_is_deterministic_and_single_cohort():
     pd.testing.assert_frame_equal(manifest_a, manifest_b)
     pd.testing.assert_frame_equal(derived_a, derived_b)
 
-    assert len(manifest_a) == 1024
+    assert len(manifest_a) == 512
     assert manifest_a["split"].nunique() == 1
     assert manifest_a["split"].iloc[0] == cme_surrogate.COHORT_LABEL
     assert manifest_a["chi"].between(2.0, 5.0).all()
     assert manifest_a["beta_w"].between(0.5, 8.0).all()
     assert np.allclose(manifest_a["U_cme"], manifest_a["U_sw"] + manifest_a["DeltaU"])
     assert derived_a["cells_per_radius"].nunique() == 1
-    assert derived_a["cells_per_radius"].iloc[0] == pytest.approx(7.2)
+    assert derived_a["cells_per_radius"].iloc[0] == pytest.approx(5.76)
 
 
 def test_parameter_hash_changes_when_domain_changes():
@@ -124,8 +132,8 @@ def test_parameter_hash_changes_when_domain_changes():
     row = manifest.iloc[0].to_dict()
 
     wider_domain_row = dict(row)
-    wider_domain_row["domain_min"] = -4.0
-    wider_domain_row["domain_max"] = 4.0
+    wider_domain_row["domain_min"] = -5.0
+    wider_domain_row["domain_max"] = 5.0
 
     narrower_domain_row = dict(row)
     narrower_domain_row["domain_min"] = -3.0
@@ -189,7 +197,7 @@ def test_stale_running_incomplete_and_failed_detection(tmp_path):
     running = cme_surrogate.validate_run(running_row, experiment_dir, stale_after_hours=6.0)
     assert running["status"] == "running"
     assert running["failure_reason"] == ""
-    assert running["completion_fraction"] == 0.5
+    assert running["completion_fraction"] == 0.3
     assert running["max_avg_abs_divB"] == 1.25e-03
 
     incomplete_row = dict(row)
@@ -482,7 +490,7 @@ def test_infer_partial_hdf5_progress_reads_sizes_and_latest_time(tmp_path):
     assert summary["probe_h5_size_bytes"] > 0
     assert summary["inferred_n_field_snapshots"] == 3
     assert summary["inferred_n_probe_samples"] == 3
-    assert summary["inferred_latest_time"] == pytest.approx(6.0)
+    assert summary["inferred_latest_time"] == pytest.approx(10.0)
 
 
 def test_update_run_index_record_persists_stalled_status(tmp_path):
@@ -593,6 +601,35 @@ def test_generate_case_visualizations_writes_expected_artifacts(tmp_path):
         assert artifact.stat().st_size > 0
 
 
+def test_field_quiver_helper_draws_vectors():
+    plt = cme_surrogate._import_pyplot()  # type: ignore[attr-defined]
+    bx = np.ones((8, 8), dtype=np.float64)
+    by = np.linspace(-0.2, 0.2, 64, dtype=np.float64).reshape(8, 8)
+    extent = (-3.0, 3.0, -3.0, 3.0)
+    stride = cme_surrogate._field_vector_stride(bx.shape, approx_vectors=4)  # type: ignore[attr-defined]
+    scale, _ = cme_surrogate._field_quiver_scale(  # type: ignore[attr-defined]
+        [{"Bx": bx, "By": by}],
+        extent,
+        stride,
+        "direction",
+    )
+
+    fig, axis = plt.subplots(figsize=(6, 4))
+    quiver = cme_surrogate._draw_field_quiver(  # type: ignore[attr-defined]
+        axis,
+        extent,
+        bx,
+        by,
+        stride,
+        scale,
+        mode="direction",
+    )
+
+    assert quiver is not None
+    assert len(axis.collections) >= 1
+    plt.close(fig)
+
+
 def test_probe_channel_plot_uses_individual_sensor_lines():
     plt = cme_surrogate._import_pyplot()  # type: ignore[attr-defined]
     sensor_x, sensor_y = cme_surrogate.sensor_layout(0.30)
@@ -637,10 +674,10 @@ def test_validate_run_backfills_missing_plot_artifacts(tmp_path):
     record = cme_surrogate.build_pending_record(row, experiment_dir)
     field_h5 = Path(record["field_h5"])
     probe_h5 = Path(record["probe_h5"])
-    _write_fake_field_h5(field_h5)
-    _write_fake_probe_h5(probe_h5, offset=0.0)
+    _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
+    _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
     cme_surrogate.write_json_atomic(Path(record["parameters_file"]), cme_surrogate.build_parameter_payload(row))
-    cme_surrogate.write_text_atomic(Path(record["log_file"]), " 100%:  t =  6.000  , avg(|divB|) =  2.5000E-03\n")
+    cme_surrogate.write_text_atomic(Path(record["log_file"]), _completion_log_line(float(row["t_final"])))
     cme_surrogate.write_json_atomic(
         Path(record["status_file"]),
         {
@@ -656,11 +693,148 @@ def test_validate_run_backfills_missing_plot_artifacts(tmp_path):
     assert validated["status"] == "completed"
     assert (field_h5.parent / "plot_manifest.json").exists()
     assert (field_h5.parent / "field_evolution.png").exists()
+    assert (field_h5.parent / "field_evolution_magnetic_vectors.png").exists()
     assert (field_h5.parent / "probe_signals.png").exists()
     assert (field_h5.parent / "probe_peak_maps.png").exists()
 
     status_payload = json.loads(Path(record["status_file"]).read_text())
     assert Path(status_payload["plot_manifest"]).exists()
+
+
+def test_validate_run_allows_intentionally_deleted_field_h5(tmp_path):
+    config = _config_with_resolution()
+    manifest, _ = cme_surrogate.build_manifest_tables(config)
+    row = manifest.iloc[0].to_dict()
+
+    experiment_dir = tmp_path / "experiment"
+    record = cme_surrogate.build_pending_record(row, experiment_dir)
+    field_h5 = Path(record["field_h5"])
+    probe_h5 = Path(record["probe_h5"])
+    _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
+    _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
+    cme_surrogate.write_json_atomic(Path(record["parameters_file"]), cme_surrogate.build_parameter_payload(row))
+    cme_surrogate.write_text_atomic(Path(record["log_file"]), _completion_log_line(float(row["t_final"])))
+
+    completed = cme_surrogate.validate_run(row, experiment_dir, stale_after_hours=6.0)
+    completed["field_h5_retained"] = False
+    completed["field_h5_deleted_after_postprocess"] = True
+    completed["field_h5_deleted_at"] = cme_surrogate.utc_now_iso()
+    completed["field_h5_size_bytes_before_deletion"] = field_h5.stat().st_size
+    cme_surrogate.persist_status_record(Path(record["status_file"]), completed, experiment_dir)
+    field_h5.unlink()
+
+    validated = cme_surrogate.validate_run(row, experiment_dir, stale_after_hours=6.0)
+    assert validated["status"] == "completed"
+    assert validated["failure_reason"] == completed["failure_reason"]
+    assert validated["n_field_snapshots"] == completed["n_field_snapshots"]
+    assert validated["final_time_reached"] == completed["final_time_reached"]
+
+
+def test_execute_case_worker_can_delete_field_h5_after_postprocess(tmp_path):
+    row = _manifest_row()
+    experiment_dir = tmp_path / "experiment"
+    run_dir = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])["run_dir"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    field_h5 = run_dir / "fields.h5"
+    probe_h5 = run_dir / "probes.h5"
+    _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
+    _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
+
+    original_validate_run = cme_surrogate.validate_run
+
+    def fake_validate_run(manifest_row, experiment_dir_in, stale_after_hours, overrides=None):
+        result = original_validate_run(manifest_row, experiment_dir_in, stale_after_hours, overrides=overrides)
+        result["status"] = "completed"
+        result["quality_pass"] = True
+        result["failure_reason"] = ""
+        return result
+
+    original_build = cme_surrogate.build_chimera_command
+    original_generate = cme_surrogate.generate_case_visualizations
+
+    try:
+        cme_surrogate.build_chimera_command = lambda repo_path, manifest_row, run_dir_in: [sys.executable, "-c", f"print({_completion_log_line(float(row['t_final']))!r}, end='')"]  # type: ignore[assignment]
+        cme_surrogate.validate_run = fake_validate_run  # type: ignore[assignment]
+        cme_surrogate.generate_case_visualizations = lambda run_record: {"plot_manifest": str(run_dir / "plot_manifest.json"), "plot_files": {"field_evolution": str(run_dir / "field_evolution.png"), "field_evolution_magnetic_vectors": str(run_dir / "field_evolution_magnetic_vectors.png"), "probe_signals": str(run_dir / "probe_signals.png"), "probe_peak_maps": str(run_dir / "probe_peak_maps.png")}}  # type: ignore[assignment]
+
+        for name in ["plot_manifest.json", "field_evolution.png", "field_evolution_magnetic_vectors.png", "probe_signals.png", "probe_peak_maps.png"]:
+            (run_dir / name).write_text("artifact\n")
+
+        result = cme_surrogate.execute_case_worker(
+            REPO_ROOT,
+            experiment_dir,
+            row,
+            stale_after_hours=6.0,
+            monitor_options={
+                "heartbeat_interval_s": 0.1,
+                "hdf5_check_interval_s": 0.1,
+                "stall_timeout_s": 5.0,
+                "delete_field_h5_after_postprocess": True,
+            },
+        )
+    finally:
+        cme_surrogate.build_chimera_command = original_build  # type: ignore[assignment]
+        cme_surrogate.validate_run = original_validate_run  # type: ignore[assignment]
+        cme_surrogate.generate_case_visualizations = original_generate  # type: ignore[assignment]
+
+    status_payload = json.loads((run_dir / "status.json").read_text())
+    assert result["status"] == "completed"
+    assert not field_h5.exists()
+    assert status_payload["field_h5_deleted_after_postprocess"] is True
+    assert status_payload["field_h5_retained"] is False
+
+
+def test_execute_case_worker_retains_field_h5_by_default(tmp_path):
+    row = _manifest_row()
+    experiment_dir = tmp_path / "experiment"
+    run_dir = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])["run_dir"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    field_h5 = run_dir / "fields.h5"
+    probe_h5 = run_dir / "probes.h5"
+    _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
+    _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
+
+    original_validate_run = cme_surrogate.validate_run
+
+    def fake_validate_run(manifest_row, experiment_dir_in, stale_after_hours, overrides=None):
+        result = original_validate_run(manifest_row, experiment_dir_in, stale_after_hours, overrides=overrides)
+        result["status"] = "completed"
+        result["quality_pass"] = True
+        result["failure_reason"] = ""
+        return result
+
+    original_build = cme_surrogate.build_chimera_command
+    original_generate = cme_surrogate.generate_case_visualizations
+
+    try:
+        cme_surrogate.build_chimera_command = lambda repo_path, manifest_row, run_dir_in: [sys.executable, "-c", f"print({_completion_log_line(float(row['t_final']))!r}, end='')"]  # type: ignore[assignment]
+        cme_surrogate.validate_run = fake_validate_run  # type: ignore[assignment]
+        cme_surrogate.generate_case_visualizations = lambda run_record: {"plot_manifest": str(run_dir / "plot_manifest.json"), "plot_files": {"field_evolution": str(run_dir / "field_evolution.png"), "field_evolution_magnetic_vectors": str(run_dir / "field_evolution_magnetic_vectors.png"), "probe_signals": str(run_dir / "probe_signals.png"), "probe_peak_maps": str(run_dir / "probe_peak_maps.png")}}  # type: ignore[assignment]
+
+        for name in ["plot_manifest.json", "field_evolution.png", "field_evolution_magnetic_vectors.png", "probe_signals.png", "probe_peak_maps.png"]:
+            (run_dir / name).write_text("artifact\n")
+
+        result = cme_surrogate.execute_case_worker(
+            REPO_ROOT,
+            experiment_dir,
+            row,
+            stale_after_hours=6.0,
+            monitor_options={
+                "heartbeat_interval_s": 0.1,
+                "hdf5_check_interval_s": 0.1,
+                "stall_timeout_s": 5.0,
+            },
+        )
+    finally:
+        cme_surrogate.build_chimera_command = original_build  # type: ignore[assignment]
+        cme_surrogate.validate_run = original_validate_run  # type: ignore[assignment]
+        cme_surrogate.generate_case_visualizations = original_generate  # type: ignore[assignment]
+
+    status_payload = json.loads((run_dir / "status.json").read_text())
+    assert result["status"] == "completed"
+    assert field_h5.exists()
+    assert status_payload["field_h5_deleted_after_postprocess"] is False
+    assert status_payload["field_h5_retained"] is True
 
 
 def test_consolidation_creates_single_dataset_h5(tmp_path):
