@@ -29,8 +29,8 @@ def _completion_log_line(final_time: float) -> str:
     return f" 100%:  t =  {final_time:0.3f}  , avg(|divB|) =  2.5000E-03\n"
 
 
-def _write_fake_probe_h5(path: Path, offset: float, final_time: float = 10.0) -> None:
-    sensor_x, sensor_y = cme_surrogate.sensor_layout(0.30)
+def _write_fake_probe_h5(path: Path, offset: float, final_time: float = 10.0, x_center: float = 2.0, y_center: float = 0.0) -> None:
+    sensor_x, sensor_y = cme_surrogate.sensor_layout(0.30, x_center=x_center, y_center=y_center)
     time_axis = _sample_time_axis(final_time)
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as handle:
@@ -158,7 +158,21 @@ def test_sensor_layout_and_command_generation(tmp_path):
     assert "probe_preset=cme_surrogate_v1" in command_text
     assert any(token.startswith("wind_u_sw=") for token in command)
     assert any(token.startswith("wind_beta=") for token in command)
+    assert any(token.startswith("wind_domain_min=") for token in command)
+    assert any(token.startswith("wind_domain_max=") for token in command)
+    assert any(token.startswith("wind_x_cme0=") for token in command)
+    assert any(token.startswith("probe_x_center=") for token in command)
+    assert any(token.startswith("probe_y_center=") for token in command)
     assert any(token.startswith("wind_t_final=") for token in command)
+
+
+def test_probe_summary_uses_sensor_grid_center_for_central_probe(tmp_path):
+    probe_h5 = tmp_path / "shifted_probes.h5"
+    _write_fake_probe_h5(probe_h5, offset=0.0, x_center=5.0, y_center=0.0)
+
+    summary = cme_surrogate.summarize_probe_file(probe_h5, arrival_threshold=1.0e-3)
+    assert summary["central_probe_detects_tracer"] is True
+    assert summary["central_probe_arrival_time"] == pytest.approx(5.0)
 
 
 def test_stale_running_incomplete_and_failed_detection(tmp_path):

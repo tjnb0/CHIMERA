@@ -78,6 +78,8 @@ MANIFEST_COLUMNS = [
     "chi",
     "beta_w",
     "impact_parameter_b",
+    "domain_min",
+    "domain_max",
     "x_cme0",
     "y_cme0",
     "R0",
@@ -348,11 +350,22 @@ def compute_derived_parameters(frame: pd.DataFrame, config: Mapping[str, Any]) -
     gamma = float(fixed["gamma"])
     rho_w = float(fixed["rho_w"])
     p_w = float(fixed["p_w"])
-    radius = float(fixed["R0"])
-    x_cme0 = float(fixed["x_cme0"])
-    x_sensor_center = float(fixed["x_sensor_center"])
-    t_final = float(fixed["t_final"])
-    resolution = int(frame["production_resolution"].iloc[0])
+    n_rows = len(frame)
+    radius = frame.get("R0", pd.Series(np.full(n_rows, float(fixed["R0"]))))
+    radius_values = radius.to_numpy(dtype=np.float64)
+    x_cme0 = frame.get("x_cme0", pd.Series(np.full(n_rows, float(fixed["x_cme0"]))))
+    x_cme0_values = x_cme0.to_numpy(dtype=np.float64)
+    x_sensor_center = frame.get("x_sensor_center", pd.Series(np.full(n_rows, float(fixed["x_sensor_center"]))))
+    x_sensor_center_values = x_sensor_center.to_numpy(dtype=np.float64)
+    y_sensor_center = frame.get("y_sensor_center", pd.Series(np.full(n_rows, float(fixed["y_sensor_center"]))))
+    y_sensor_center_values = y_sensor_center.to_numpy(dtype=np.float64)
+    t_final = frame.get("t_final", pd.Series(np.full(n_rows, float(fixed["t_final"]))))
+    t_final_values = t_final.to_numpy(dtype=np.float64)
+    domain_min = frame.get("domain_min", pd.Series(np.full(n_rows, float(fixed["domain_min"]))))
+    domain_min_values = domain_min.to_numpy(dtype=np.float64)
+    domain_max = frame.get("domain_max", pd.Series(np.full(n_rows, float(fixed["domain_max"]))))
+    domain_max_values = domain_max.to_numpy(dtype=np.float64)
+    resolution = frame["production_resolution"].to_numpy(dtype=np.float64)
 
     u_sw = frame["U_sw"].to_numpy(dtype=np.float64)
     delta_u = frame["DeltaU"].to_numpy(dtype=np.float64)
@@ -368,10 +381,18 @@ def compute_derived_parameters(frame: pd.DataFrame, config: Mapping[str, Any]) -
     cf_w = np.maximum(cs_w, va_w)
     cf_cme = np.maximum(cs_cme, va_cme)
 
-    sensor_x, sensor_y = sensor_layout(radius, x_center=float(fixed["x_sensor_center"]), y_center=float(fixed["y_sensor_center"]))
-    sensor_x_json = json.dumps(sensor_x.tolist())
-    sensor_y_json = json.dumps(sensor_y.tolist())
-    dx = (float(fixed["domain_max"]) - float(fixed["domain_min"])) / float(resolution)
+    sensor_x_json: list[str] = []
+    sensor_y_json: list[str] = []
+    for radius_value, x_center_value, y_center_value in zip(
+        radius_values,
+        x_sensor_center_values,
+        y_sensor_center_values,
+        strict=True,
+    ):
+        sensor_x, sensor_y = sensor_layout(radius_value, x_center=float(x_center_value), y_center=float(y_center_value))
+        sensor_x_json.append(json.dumps(sensor_x.tolist()))
+        sensor_y_json.append(json.dumps(sensor_y.tolist()))
+    dx = (domain_max_values - domain_min_values) / resolution
 
     derived = pd.DataFrame(
         {
@@ -392,10 +413,10 @@ def compute_derived_parameters(frame: pd.DataFrame, config: Mapping[str, Any]) -
             "ram_pressure_sw": rho_w * u_sw * u_sw,
             "ram_pressure_cme": chi * rho_w * u_cme * u_cme,
             "ram_pressure_rel": rho_w * delta_u * delta_u,
-            "t_cc": np.sqrt(chi) * radius / delta_u,
-            "ballistic_arrival_time": (x_sensor_center - x_cme0) / u_cme,
-            "cells_per_radius": radius / dx,
-            "final_time": t_final,
+            "t_cc": np.sqrt(chi) * radius_values / delta_u,
+            "ballistic_arrival_time": (x_sensor_center_values - x_cme0_values) / u_cme,
+            "cells_per_radius": radius_values / dx,
+            "final_time": t_final_values,
             "probe_x_coordinates": sensor_x_json,
             "probe_y_coordinates": sensor_y_json,
         }
@@ -489,6 +510,7 @@ def build_parameter_payload(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def build_chimera_command(repo_path: Path, row: Mapping[str, Any], run_dir: Path) -> list[str]:
+    default_fixed = DEFAULT_DESIGN_CONFIG["fixed"]
     return [
         str(repo_path / "chimera"),
         str(PROBLEM_TYPE),
@@ -503,6 +525,11 @@ def build_chimera_command(repo_path: Path, row: Mapping[str, Any], run_dir: Path
         f"wind_chi={_format_float(float(row['chi']))}",
         f"wind_beta={_format_float(float(row['beta_w']))}",
         f"wind_b={_format_float(float(row['impact_parameter_b']))}",
+        f"wind_domain_min={_format_float(float(row.get('domain_min', default_fixed['domain_min'])))}",
+        f"wind_domain_max={_format_float(float(row.get('domain_max', default_fixed['domain_max'])))}",
+        f"wind_x_cme0={_format_float(float(row.get('x_cme0', default_fixed['x_cme0'])))}",
+        f"probe_x_center={_format_float(float(row.get('x_sensor_center', default_fixed['x_sensor_center'])))}",
+        f"probe_y_center={_format_float(float(row.get('y_sensor_center', default_fixed['y_sensor_center'])))}",
         f"wind_t_final={_format_float(float(row['t_final']))}",
     ]
 
@@ -961,7 +988,9 @@ def read_probe_file(probe_path: Path) -> dict[str, Any]:
 
 
 def _central_probe_indices(sensor_x: np.ndarray, sensor_y: np.ndarray) -> tuple[int, int]:
-    distance = (sensor_x - 2.0) ** 2 + (sensor_y - 0.0) ** 2
+    x_center = 0.5 * (float(np.min(sensor_x)) + float(np.max(sensor_x)))
+    y_center = 0.5 * (float(np.min(sensor_y)) + float(np.max(sensor_y)))
+    distance = (sensor_x - x_center) ** 2 + (sensor_y - y_center) ** 2
     index = np.unravel_index(int(np.argmin(distance)), distance.shape)
     return int(index[0]), int(index[1])
 

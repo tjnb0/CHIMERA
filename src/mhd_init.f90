@@ -62,13 +62,25 @@ module mhd_init
     real(8) :: wind_cloud_crushing_time = 0.0d0
     real(8) :: wind_cells_per_radius = 0.0d0
     real(8) :: wind_final_time = default_tEnd
+    real(8) :: wind_probe_center_x = 0.0d0
+    real(8) :: wind_probe_center_y = 0.0d0
     real(8) :: cme_surrogate_u_sw = -1.0d0
     real(8) :: cme_surrogate_delta_u = -1.0d0
     real(8) :: cme_surrogate_chi = -1.0d0
     real(8) :: cme_surrogate_beta = -1.0d0
     real(8) :: cme_surrogate_impact_b = 0.0d0
     real(8) :: cme_surrogate_t_final = -1.0d0
+    real(8) :: cme_surrogate_domain_min_override = 0.0d0
+    real(8) :: cme_surrogate_domain_max_override = 0.0d0
+    real(8) :: cme_surrogate_x_cme0_override = 0.0d0
+    real(8) :: cme_surrogate_probe_x_center_override = 0.0d0
+    real(8) :: cme_surrogate_probe_y_center_override = 0.0d0
     logical :: cme_surrogate_impact_b_is_set = .false.
+    logical :: cme_surrogate_domain_min_is_set = .false.
+    logical :: cme_surrogate_domain_max_is_set = .false.
+    logical :: cme_surrogate_x_cme0_is_set = .false.
+    logical :: cme_surrogate_probe_x_center_is_set = .false.
+    logical :: cme_surrogate_probe_y_center_is_set = .false.
 
     ! Fluid and field variables (fluid, Bfield, potential, conserved vars, etc)
     real(8), allocatable :: rho(:,:)                 ! Cell-centered mass density 
@@ -171,7 +183,17 @@ contains
         cme_surrogate_beta = -1.0d0
         cme_surrogate_impact_b = 0.0d0
         cme_surrogate_t_final = -1.0d0
+        cme_surrogate_domain_min_override = 0.0d0
+        cme_surrogate_domain_max_override = 0.0d0
+        cme_surrogate_x_cme0_override = 0.0d0
+        cme_surrogate_probe_x_center_override = 0.0d0
+        cme_surrogate_probe_y_center_override = 0.0d0
         cme_surrogate_impact_b_is_set = .false.
+        cme_surrogate_domain_min_is_set = .false.
+        cme_surrogate_domain_max_is_set = .false.
+        cme_surrogate_x_cme0_is_set = .false.
+        cme_surrogate_probe_x_center_is_set = .false.
+        cme_surrogate_probe_y_center_is_set = .false.
         call clear_wind_tunnel_metadata()
     end subroutine apply_default_runtime_configuration
 
@@ -205,6 +227,8 @@ contains
         wind_cloud_crushing_time = 0.0d0
         wind_cells_per_radius = 0.0d0
         wind_final_time = default_tEnd
+        wind_probe_center_x = 0.0d0
+        wind_probe_center_y = 0.0d0
     end subroutine clear_wind_tunnel_metadata
 
 
@@ -306,10 +330,14 @@ contains
         real(8), parameter :: domain_min0 = -5.0d0
         real(8), parameter :: domain_max0 = 5.0d0
         real(8), parameter :: x_cme0 = -2.0d0
+        real(8), parameter :: probe_center_x0 = 2.0d0
+        real(8), parameter :: probe_center_y0 = 0.0d0
         real(8), parameter :: radius0 = 0.30d0
         real(8), parameter :: interface_width0 = 0.06d0
         real(8), parameter :: t_final0 = 10.0d0
         real(8) :: u_sw, delta_u, chi, beta_w, impact_b, u_cme, bmag, t_final_case
+        real(8) :: domain_min_case, domain_max_case, x_cme0_case
+        real(8) :: probe_center_x_case, probe_center_y_case
 
         u_sw = merge(cme_surrogate_u_sw, 0.6d0, cme_surrogate_u_sw > 0.0d0)
         delta_u = merge(cme_surrogate_delta_u, 0.9d0, cme_surrogate_delta_u > 0.0d0)
@@ -318,6 +346,11 @@ contains
         impact_b = 0.0d0
         if (cme_surrogate_impact_b_is_set) impact_b = cme_surrogate_impact_b
         t_final_case = merge(cme_surrogate_t_final, t_final0, cme_surrogate_t_final > 0.0d0)
+        domain_min_case = merge(cme_surrogate_domain_min_override, domain_min0, cme_surrogate_domain_min_is_set)
+        domain_max_case = merge(cme_surrogate_domain_max_override, domain_max0, cme_surrogate_domain_max_is_set)
+        x_cme0_case = merge(cme_surrogate_x_cme0_override, x_cme0, cme_surrogate_x_cme0_is_set)
+        probe_center_x_case = merge(cme_surrogate_probe_x_center_override, probe_center_x0, cme_surrogate_probe_x_center_is_set)
+        probe_center_y_case = merge(cme_surrogate_probe_y_center_override, probe_center_y0, cme_surrogate_probe_y_center_is_set)
 
         if (u_sw <= 0.0d0) then
             print *, "ERROR: wind_u_sw must be positive for cme_surrogate_v1"
@@ -347,7 +380,20 @@ contains
         u_cme = u_sw + delta_u
         bmag = sqrt(2.0d0 * pth_w / beta_w)
 
-        call set_square_domain_and_runtime(domain_min0, domain_max0, t_final_case)
+        call set_square_domain_and_runtime(domain_min_case, domain_max_case, t_final_case)
+
+        if (x_cme0_case <= domain_min .or. x_cme0_case >= domain_max) then
+            print *, "ERROR: wind_x_cme0 must lie inside the cme_surrogate_v1 domain"
+            stop
+        end if
+        if (probe_center_x_case - radius0 < domain_min .or. probe_center_x_case + radius0 > domain_max) then
+            print *, "ERROR: probe_x_center must keep the full cme_surrogate_v1 sensor grid inside the domain"
+            stop
+        end if
+        if (probe_center_y_case - radius0 < domain_min .or. probe_center_y_case + radius0 > domain_max) then
+            print *, "ERROR: probe_y_center must keep the full cme_surrogate_v1 sensor grid inside the domain"
+            stop
+        end if
 
         wind_case_name = "cme_surrogate_v1"
         wind_pressure_equilibrium = .true.
@@ -358,7 +404,7 @@ contains
         wind_ambient_vy = 0.0d0
         wind_ambient_bx = bmag
         wind_ambient_by = 0.0d0
-        wind_cloud_center_x = x_cme0
+        wind_cloud_center_x = x_cme0_case
         wind_cloud_center_y = impact_b * radius0
         wind_cloud_center_x_local = wind_cloud_center_x - domain_min
         wind_cloud_center_y_local = wind_cloud_center_y - domain_min
@@ -366,6 +412,8 @@ contains
         wind_interface_width = interface_width0
         wind_cloud_vx = u_cme
         wind_cloud_vy = 0.0d0
+        wind_probe_center_x = probe_center_x_case
+        wind_probe_center_y = probe_center_y_case
 
         call finalize_wind_case_metadata()
     end subroutine configure_cme_surrogate_case
@@ -587,6 +635,8 @@ contains
             print *, "  wind_t_final : optional key=value final time override for cme_surrogate_v1"
             print *, "  probe_preset : optional key=value selector for native-timestep virtual probes"
             print *, "  wind_u_sw / wind_delta_u / wind_chi / wind_beta / wind_b : optional cme_surrogate_v1 overrides"
+            print *, "  wind_domain_min / wind_domain_max / wind_x_cme0 : optional cme_surrogate_v1 geometry overrides"
+            print *, "  probe_x_center / probe_y_center : optional cme_surrogate_v1 probe-center overrides"
             print *, "  target_M_s / target_beta : optional key=value overrides for problem_type=5"
             stop
         end if
@@ -749,6 +799,66 @@ contains
                                 print *, "ERROR: Invalid wind_t_final value: '", trim(value_str), "'"
                                 stop
                             end if
+
+                        case ("wind_domain_min")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_domain_min is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_domain_min_override
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_domain_min value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_domain_min_is_set = .true.
+
+                        case ("wind_domain_max")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_domain_max is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_domain_max_override
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_domain_max value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_domain_max_is_set = .true.
+
+                        case ("wind_x_cme0")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: wind_x_cme0 is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_x_cme0_override
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid wind_x_cme0 value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_x_cme0_is_set = .true.
+
+                        case ("probe_x_center")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: probe_x_center is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_probe_x_center_override
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid probe_x_center value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_probe_x_center_is_set = .true.
+
+                        case ("probe_y_center")
+                            if (problem_type /= 6) then
+                                print *, "ERROR: probe_y_center is only valid for problem_type=6"
+                                stop
+                            end if
+                            read(value_str, *, iostat=istat) cme_surrogate_probe_y_center_override
+                            if (istat /= 0) then
+                                print *, "ERROR: Invalid probe_y_center value: '", trim(value_str), "'"
+                                stop
+                            end if
+                            cme_surrogate_probe_y_center_is_set = .true.
 
                         case ("target_m_s")
                             if (problem_type /= 5) then

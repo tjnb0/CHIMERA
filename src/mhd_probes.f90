@@ -1,6 +1,7 @@
 module mhd_probes
     use mhd_config, only: problem_type, probe_preset_argument
-    use mhd_init, only: N, domain_min, domain_max, dx, wind_case_name, wind_cloud_radius
+    use mhd_init, only: N, domain_min, domain_max, dx, wind_case_name, wind_cloud_radius, &
+                        wind_probe_center_x, wind_probe_center_y
     use mhd_tracer, only: tracer_enabled, cme_fraction, sync_cell_cme_fraction_from_conserved
 
     implicit none
@@ -94,8 +95,8 @@ contains
 
         do iy = 1, probe_sensor_count_y
             do ix = 1, probe_sensor_count_x
-                probe_sensor_x(ix, iy) = 2.0d0 + offsets(ix)
-                probe_sensor_y(ix, iy) = 0.0d0 + offsets(iy)
+                probe_sensor_x(ix, iy) = wind_probe_center_x + offsets(ix)
+                probe_sensor_y(ix, iy) = wind_probe_center_y + offsets(iy)
             end do
         end do
     end subroutine populate_cme_surrogate_layout
