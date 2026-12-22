@@ -23,6 +23,8 @@ program test_bcs
     call test_ghost_cells(n_pass, n_fail)
     call test_xhi_inflow_flux(n_pass, n_fail)
     call test_uniform_freestream(n_pass, n_fail)
+    call test_transverse_inflow(n_pass, n_fail)
+    call test_open_corner_flux(n_pass, n_fail)
 
     write(*, '(A, I0, A, I0, A)') &
         "bcs: ", n_pass, " passed, ", n_fail, " failed"
@@ -287,6 +289,70 @@ contains
         call check("free-stream: Bx preserved",               Bx_err  < 5.0d-12, n_pass, n_fail)
         call check("free-stream: By preserved",               By_err  < 5.0d-12, n_pass, n_fail)
     end subroutine test_uniform_freestream
+
+
+    subroutine test_transverse_inflow(n_pass, n_fail)
+        integer, intent(inout) :: n_pass, n_fail
+        real(8) :: change_x(nx,ny)
+        integer :: axis
+
+        ! An interior shear meets an aligned, uniform inlet. The first column
+        ! has a different induction flux from the second, including at the seam.
+        do axis = 1, 2
+            rho = 1.0d0
+            P = 1.5d0
+            if (axis == 1) then
+                BC_xlo = BC_INFLOW; BC_xhi = BC_OUTFLOW
+                BC_ylo = BC_PERIODIC; BC_yhi = BC_PERIODIC
+                Bx = 1.0d0; By = 0.0d0
+                vx = 0.5d0; vy = 0.1d0 * sin(twoPi * Y)
+                call set_uniform_prescribed_boundary_state(1.0d0, 0.5d0, 0.0d0, 1.5d0, 1.0d0, 0.0d0)
+            else
+                BC_ylo = BC_INFLOW; BC_yhi = BC_OUTFLOW
+                BC_xlo = BC_PERIODIC; BC_xhi = BC_PERIODIC
+                By = 1.0d0; Bx = 0.0d0
+                vy = 0.5d0; vx = 0.1d0 * sin(twoPi * X)
+                call set_uniform_prescribed_boundary_state(1.0d0, 0.0d0, 0.5d0, 1.5d0, 0.0d0, 1.0d0)
+            end if
+            b_x = Bx; b_y = By
+            call get_conserved(rho, vx, vy, P, Bx, By, gamma, vol, N, N, Mass, Momx, Momy, Energy)
+            call run_simulation(verbose=.false., t_stop=0.005d0)
+            call check("inlet shear: solenoidal including boundary cells", maxval(abs(divB)) < tol, n_pass, n_fail)
+            if (axis == 1) then
+                change_x = b_y
+                call check("inlet shear: xlo responds independently", maxval(abs(b_y(1,:)-b_y(2,:))) > flux_tol, n_pass, n_fail)
+            else
+                call check("inlet shear: ylo responds independently", maxval(abs(b_x(:,1)-b_x(:,2))) > flux_tol, n_pass, n_fail)
+                call check("inlet shear: axes agree", maxval(abs(transpose(b_x)-change_x)) < tol, n_pass, n_fail)
+            end if
+        end do
+    end subroutine test_transverse_inflow
+
+
+    subroutine test_open_corner_flux(n_pass, n_fail)
+        integer, intent(inout) :: n_pass, n_fail
+        real(8) :: left(ny), bottom(nx), flux_left(ny), flux_bottom(nx)
+        real(8), parameter :: ratio = 0.125d0
+
+        BC_xlo = BC_OUTFLOW; BC_xhi = BC_OUTFLOW
+        BC_ylo = BC_OUTFLOW; BC_yhi = BC_OUTFLOW
+        b_x = 0.0d0; b_y = 0.0d0
+        left = 0.0d0; bottom = 0.0d0
+        flux_By_X = 0.0d0; flux_Bx_Y = 0.0d0
+        flux_left = 0.0d0; flux_bottom = 0.0d0
+        flux_left(1) = 2.0d0
+        flux_bottom(1) = -1.0d0
+        ! Only Ez(0,0), Ez(0,1) and Ez(1,0) are nonzero: -1.5, -0.5, -0.25.
+        call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, ratio*dx, nx, ny, &
+                                   left, bottom, flux_left, flux_bottom)
+        call compute_divB(b_x, b_y, dx, nx, ny, divB, left, bottom)
+        call average_face_to_cell_B(b_x, b_y, nx, ny, Bx, By, left, bottom)
+        call check("open corner: low normal fields", abs(left(1)+ratio) < tol .and. &
+                   abs(bottom(1)-1.25d0*ratio) < tol, n_pass, n_fail)
+        call check("open corner: both faces enter cell average", abs(Bx(1,1)+0.625d0*ratio) < tol .and. &
+                   abs(By(1,1)-0.875d0*ratio) < tol, n_pass, n_fail)
+        call check("open corner: divergence cancels", maxval(abs(divB)) < tol, n_pass, n_fail)
+    end subroutine test_open_corner_flux
 
 
     subroutine check(name, passed, n_pass, n_fail)

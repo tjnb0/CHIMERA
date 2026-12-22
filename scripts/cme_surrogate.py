@@ -120,6 +120,7 @@ RUN_INDEX_COLUMNS = [
     "case_id",
     "split",
     "parameter_hash",
+    "solver_sha256",
     "status",
     "completion_fraction",
     "started_at",
@@ -503,6 +504,8 @@ def build_pilot_cases_table(config: Mapping[str, Any]) -> pd.DataFrame:
 
 def build_parameter_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     payload = {key: row[key] for key in MANIFEST_COLUMNS if key in row}
+    if "solver_sha256" in row:
+        payload["solver_sha256"] = row["solver_sha256"]
     payload["domain_min"] = float(row.get("domain_min", DEFAULT_DESIGN_CONFIG["fixed"]["domain_min"]))
     payload["domain_max"] = float(row.get("domain_max", DEFAULT_DESIGN_CONFIG["fixed"]["domain_max"]))
     payload["problem_type"] = PROBLEM_TYPE
@@ -757,6 +760,7 @@ def build_pending_record(row: Mapping[str, Any], experiment_dir: Path) -> dict[s
         "case_id": row["case_id"],
         "split": row.get("split", COHORT_LABEL),
         "parameter_hash": row["parameter_hash"],
+        "solver_sha256": row.get("solver_sha256", ""),
         "status": "pending",
         "completion_fraction": 0.0,
         "started_at": "",
@@ -810,9 +814,14 @@ def initialize_run_index(manifest_df: pd.DataFrame, experiment_dir: Path) -> pd.
 
 
 def load_manifest(path: Path | str) -> pd.DataFrame:
-    manifest = pd.read_csv(path)
+    manifest = pd.read_csv(path, float_precision="round_trip")
     if "split" not in manifest.columns:
         manifest["split"] = COHORT_LABEL
+    if manifest["case_id"].duplicated().any():
+        raise ValueError("Duplicate case_id in manifest")
+    for row in manifest.to_dict(orient="records"):
+        if row["parameter_hash"] != parameter_hash(row):
+            raise ValueError(f"{row['case_id']} has a stale parameter_hash. Regenerate the manifest.")
     return manifest
 
 
@@ -821,6 +830,88 @@ def load_run_index(path: Path | str) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=RUN_INDEX_COLUMNS)
     return pd.read_csv(path)
+
+
+def _experiment_solver(experiment_dir: Path) -> str:
+    path = experiment_dir / "solver.sha256"
+    return path.read_text().strip() if path.is_file() else ""
+
+
+def _case_identity_error(row: Mapping[str, Any], parameters_file: Path, solver: str) -> str:
+    if not parameters_file.is_file():
+        return "missing_parameters_file"
+    try:
+        payload = json.loads(parameters_file.read_text())
+    except json.JSONDecodeError:
+        return "invalid_parameters_json"
+    if not isinstance(payload, dict) or payload.get("case_id") != row["case_id"]:
+        return "case_id_mismatch"
+    try:
+        actual_hash = parameter_hash(payload)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "invalid_parameters_json"
+    if payload.get("parameter_hash") != row["parameter_hash"] or actual_hash != row["parameter_hash"]:
+        return "parameter_hash_mismatch"
+    if not re.fullmatch("[0-9a-f]{64}", solver) or payload.get("solver_sha256") != solver:
+        return "solver_sha256_mismatch"
+    return ""
+
+
+def check_experiment_identity(
+    manifest: pd.DataFrame, experiment_dir: Path, run_index: pd.DataFrame, executable: Path | None = None
+) -> str:
+    """Check the entire cache before selecting work, even for a one-case resume."""
+    solver = _experiment_solver(experiment_dir)
+    message = f"Use a fresh output directory to keep {experiment_dir} separate."
+    if (experiment_dir / "solver.sha256").exists() and not re.fullmatch("[0-9a-f]{64}", solver):
+        raise ValueError(f"Invalid solver.sha256. {message}")
+    if executable is not None and solver and hashlib.sha256(executable.read_bytes()).hexdigest() != solver:
+        raise ValueError(f"CHIMERA executable differs from the recorded build. {message}")
+
+    cases = manifest.set_index("case_id", drop=False).to_dict(orient="index")
+    if run_index["case_id"].duplicated().any():
+        raise ValueError(f"Duplicate case_id in run index. {message}")
+    started = set()
+    for record in run_index.to_dict(orient="records"):
+        case_id = record["case_id"]
+        if case_id not in cases or record["parameter_hash"] != cases[case_id]["parameter_hash"]:
+            raise ValueError(f"{case_id} differs from the indexed design. {message}")
+        if record["status"] != "pending":
+            started.add(case_id)
+            if not solver or record.get("solver_sha256") != solver:
+                raise ValueError(f"{case_id} has a missing or different solver in the index. {message}")
+
+    # A missing or out-of-date index must not let us relabel files from another build.
+    started.update(path.name for path in (experiment_dir / "runs").glob("*") if path.is_dir() and any(path.iterdir()))
+    for case_id in sorted(started):
+        if case_id not in cases:
+            raise ValueError(f"{case_id} is absent from the manifest. {message}")
+        paths = case_run_paths(experiment_dir, case_id)
+        error = _case_identity_error(cases[case_id], paths["parameters_file"], solver)
+        if error:
+            raise ValueError(f"{case_id} has {error}. {message}")
+    return solver
+
+
+def _bind_case_solver(experiment_dir: Path, row: Mapping[str, Any], executable: Path) -> str:
+    # Recheck each launch in case the executable was rebuilt during a long ensemble.
+    solver = hashlib.sha256(executable.read_bytes()).hexdigest()
+    marker = experiment_dir / "solver.sha256"
+    with RUN_INDEX_WRITE_LOCK:
+        if not marker.exists():
+            if any((experiment_dir / "runs").glob("*/*")):
+                raise ValueError("Unversioned run files exist. Use a fresh output directory.")
+            experiment_dir.mkdir(parents=True, exist_ok=True)
+            with marker.open("x") as handle:
+                handle.write(solver + "\n")
+        if _experiment_solver(experiment_dir) != solver:
+            raise ValueError("CHIMERA executable changed. Use a fresh output directory.")
+    paths = case_run_paths(experiment_dir, row["case_id"])
+    if paths["run_dir"].is_dir() and any(paths["run_dir"].iterdir()):
+        error = _case_identity_error(row, paths["parameters_file"], solver)
+        if error:
+            raise ValueError(f"{row['case_id']} has {error}. Use a fresh output directory.")
+    return solver
 
 
 def update_run_index_record(experiment_dir: Path, record: Mapping[str, Any]) -> None:
@@ -873,9 +964,14 @@ def snapshot_keys(group: h5py.Group) -> list[str]:
 
 def _load_probe_cube(dataset: h5py.Dataset, expected_time_len: int) -> np.ndarray:
     values = np.asarray(dataset)
-    if values.shape[0] == expected_time_len:
+    # The Fortran writer puts time last as seen by h5py, even for a 5x5x5 cube.
+    if values.shape == (5, 5, expected_time_len) and expected_time_len == 5:
+        sampling = dataset.file.get("metadata/sampling_mode")
+        if sampling is not None and read_text_scalar(sampling) == "native_timestep":
+            return np.moveaxis(values, -1, 0)
+    if values.shape == (expected_time_len, 5, 5):
         return values
-    if values.shape[-1] == expected_time_len:
+    if values.shape == (5, 5, expected_time_len):
         return np.moveaxis(values, -1, 0)
     raise ValueError(f"Unrecognized probe dataset shape {values.shape} for {dataset.name}")
 
@@ -959,7 +1055,7 @@ def summarize_field_file(field_path: Path) -> dict[str, Any]:
     return summary
 
 
-def read_probe_file(probe_path: Path) -> dict[str, Any]:
+def read_probe_file(probe_path: Path, *, expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
     with h5py.File(probe_path, "r") as handle:
         required_groups = {"time", "signals", "metadata", "sensor_x", "sensor_y"}
         missing = sorted(required_groups.difference(handle.keys()))
@@ -967,17 +1063,30 @@ def read_probe_file(probe_path: Path) -> dict[str, Any]:
             raise ValueError(f"probe file is missing required groups: {', '.join(missing)}")
 
         time_axis = np.asarray(handle["time/sim_time"], dtype=np.float64)
-        if time_axis.size == 0:
-            raise ValueError("probe file contains an empty time axis")
+        if time_axis.ndim != 1 or time_axis.size == 0:
+            raise ValueError("probe time axis must be a nonempty vector")
+        if not np.isfinite(time_axis).all() or not np.all(np.diff(time_axis) > 0.0):
+            raise ValueError("probe times must be finite and strictly increasing")
 
         channels: dict[str, np.ndarray] = {}
         for name in DATASET_SIGNAL_ORDER:
             if name not in handle["signals"]:
                 raise ValueError(f"probe file is missing channel '{name}'")
             channels[name] = _load_probe_cube(handle["signals"][name], len(time_axis))
+            if not np.isfinite(channels[name]).all():
+                raise ValueError(f"probe channel '{name}' contains nonfinite samples")
 
         sensor_x = np.asarray(handle["sensor_x"], dtype=np.float64)
         sensor_y = np.asarray(handle["sensor_y"], dtype=np.float64)
+        for name, grid in (("sensor_x", sensor_x), ("sensor_y", sensor_y)):
+            if grid.shape != (5, 5) or not np.isfinite(grid).all():
+                raise ValueError(f"{name} must be a finite 5x5 grid")
+        if expected is not None:
+            if not np.allclose(time_axis[[0, -1]], [0.0, expected["t_final"]], rtol=0.0, atol=1.0e-8):
+                raise ValueError("probe times do not span the requested run")
+            layout = sensor_layout(expected["R0"], expected["x_sensor_center"], expected["y_sensor_center"])
+            if not np.allclose((sensor_x, sensor_y), layout, rtol=0.0, atol=1.0e-10):
+                raise ValueError("probe coordinates differ from the requested sensor layout")
         return {
             "time": time_axis,
             "signals": channels,
@@ -995,8 +1104,10 @@ def _central_probe_indices(sensor_x: np.ndarray, sensor_y: np.ndarray) -> tuple[
     return int(index[0]), int(index[1])
 
 
-def summarize_probe_file(probe_path: Path, arrival_threshold: float) -> dict[str, Any]:
-    run = read_probe_file(probe_path)
+def summarize_probe_file(
+    probe_path: Path, arrival_threshold: float, *, expected: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    run = read_probe_file(probe_path, expected=expected)
     time_axis = run["time"]
     sensor_x = run["sensor_x"]
     sensor_y = run["sensor_y"]
@@ -1526,6 +1637,8 @@ def validate_run(
     record.update({key: value for key, value in overrides.items() if key in RUN_INDEX_COLUMNS})
     record.update(
         {
+            "case_id": manifest_row["case_id"],
+            "quality_pass": False,
             "split": manifest_row.get("split", COHORT_LABEL),
             "run_dir": str(paths["run_dir"]),
             "command_file": str(paths["command_file"]),
@@ -1544,18 +1657,18 @@ def validate_run(
         return record
 
     issues: list[str] = []
-    parameter_payload: dict[str, Any] = {}
-    if Path(record["parameters_file"]).exists():
-        try:
-            parameter_payload = json.loads(Path(record["parameters_file"]).read_text())
-        except json.JSONDecodeError as exc:
-            record["status"] = "corrupted"
-            record["failure_reason"] = f"invalid_parameters_json: {exc}"
+    if paths["run_dir"].is_dir() and any(paths["run_dir"].iterdir()):
+        solver = _experiment_solver(experiment_dir)
+        error = _case_identity_error(manifest_row, paths["parameters_file"], solver)
+        if not error and record["parameter_hash"] != manifest_row["parameter_hash"]:
+            error = "parameter_hash_mismatch"
+        if not error and record["solver_sha256"] and record["solver_sha256"] != solver:
+            error = "solver_sha256_mismatch"
+        if error:
+            record["status"] = "corrupted" if error == "invalid_parameters_json" else "stale"
+            record["failure_reason"] = error
             return record
-        if parameter_payload.get("parameter_hash") != manifest_row["parameter_hash"]:
-            record["status"] = "stale"
-            record["failure_reason"] = "parameter_hash_mismatch"
-            return record
+        record["solver_sha256"] = solver
 
     log_path = Path(record["log_file"])
     record["completion_fraction"] = _parse_completion_fraction_from_log(
@@ -1643,7 +1756,10 @@ def validate_run(
         field_summary = {key: record[key] for key in FIELD_SUMMARY_KEYS}
 
     try:
-        probe_summary = summarize_probe_file(Path(record["probe_h5"]), float(DEFAULT_DESIGN_CONFIG["quality_thresholds"]["central_probe_threshold"]))
+        probe_summary = summarize_probe_file(
+            Path(record["probe_h5"]), float(DEFAULT_DESIGN_CONFIG["quality_thresholds"]["central_probe_threshold"]),
+            expected=manifest_row,
+        )
     except Exception as exc:  # noqa: BLE001
         if prior_status in MONITOR_FAILURE_STATUSES:
             record["status"] = prior_status
@@ -2002,9 +2118,10 @@ def execute_case_worker(
     )
 
     paths = case_run_paths(experiment_dir, str(manifest_row["case_id"]))
-    paths["run_dir"].mkdir(parents=True, exist_ok=True)
-
     command = build_chimera_command(repo_path, manifest_row, paths["run_dir"])
+    solver = _bind_case_solver(experiment_dir, manifest_row, Path(command[0]))
+    manifest_row = {**manifest_row, "solver_sha256": solver}
+    paths["run_dir"].mkdir(parents=True, exist_ok=True)
     command_text = shlex.join(command)
     parameters_payload = build_parameter_payload(manifest_row)
     write_text_atomic(paths["command_file"], command_text + "\n")
@@ -2345,7 +2462,7 @@ def resample_probe_signals(time_axis: np.ndarray, signals: np.ndarray, target_ti
 
 
 def load_completed_case_signals(run_record: Mapping[str, Any]) -> dict[str, Any]:
-    probe = read_probe_file(Path(run_record["probe_h5"]))
+    probe = read_probe_file(Path(run_record["probe_h5"]), expected=run_record)
     signals = normalize_probe_signals(probe["signals"])
     return {
         "time": probe["time"],
@@ -2389,12 +2506,11 @@ def _tracer_mass_and_centroid(rho: np.ndarray, cme_fraction: np.ndarray, domain_
     total = float(q_cme.sum()) * dx * dx
     if total <= 0.0:
         return 0.0, math.nan, math.nan
-    x = domain_min + (np.arange(rho.shape[0], dtype=np.float64) + 0.5) * dx
-    y = domain_min + (np.arange(rho.shape[1], dtype=np.float64) + 0.5) * dx
-    X = np.repeat(x[:, None], rho.shape[1], axis=1)
-    Y = np.repeat(y[None, :], rho.shape[0], axis=0)
-    centroid_x = float((q_cme * X).sum() * dx * dx / total)
-    centroid_y = float((q_cme * Y).sum() * dx * dx / total)
+    ny, nx = rho.shape
+    x = domain_min + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+    y = domain_min + (np.arange(ny, dtype=np.float64) + 0.5) * dx
+    centroid_x = float((q_cme * x[None, :]).sum() * dx * dx / total)
+    centroid_y = float((q_cme * y[:, None]).sum() * dx * dx / total)
     return total, centroid_x, centroid_y
 
 
@@ -2404,6 +2520,9 @@ def run_resolution_pilot(config: Mapping[str, Any], output_root: Path, repo_path
     quality = config["quality_thresholds"]
     rows: list[dict[str, Any]] = []
     pilot_experiment_dir = output_root / "pilot"
+    check_experiment_identity(
+        pilot_df, pilot_experiment_dir, load_run_index(pilot_experiment_dir / "run_index.csv"), repo_path / "chimera"
+    )
 
     for row in pilot_df.to_dict(orient="records"):
         case_paths = case_run_paths(pilot_experiment_dir, row["case_id"])
@@ -2411,6 +2530,8 @@ def run_resolution_pilot(config: Mapping[str, Any], output_root: Path, repo_path
             result = validate_run(row, pilot_experiment_dir, stale_after_hours=float(config["stale_after_hours"]))
         else:
             result = execute_case_worker(repo_path, pilot_experiment_dir, row, stale_after_hours=float(config["stale_after_hours"]))
+        if result["status"] != "completed":
+            raise ValueError(f"Cannot compare {row['case_id']} with status {result['status']}: {result['failure_reason']}")
         run_dir = Path(result["run_dir"])
         wall_time_s = float(result["wall_time_s"]) if pd.notna(result["wall_time_s"]) else math.nan
         output_size_bytes = 0
@@ -2423,6 +2544,7 @@ def run_resolution_pilot(config: Mapping[str, Any], output_root: Path, repo_path
             {
                 "case_label": row["case_label"],
                 "case_id": row["case_id"],
+                "solver_sha256": result["solver_sha256"],
                 "production_resolution": int(row["production_resolution"]),
                 "wall_time_s": wall_time_s,
                 "output_size_bytes": output_size_bytes,

@@ -10,7 +10,7 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 ## Storage And Update Path
 - `Verified`: `src/mhd_tracer.f90` owns the tracer state, reconstructions, face fluxes, prescribed boundary fraction, snapshot buffer, and clipping diagnostics.
 - `Verified`: `src/main.f90` initializes tracer storage, derives the problem-specific initial `cme_fraction`, converts it to conserved `Q_cme`, and passes trimmed tracer snapshots plus metadata to the HDF5 writer.
-- `Verified`: `src/mhd_driver.f90::run_simulation` updates `Q_cme` during every SSP-RK3 stage, applies the tracer-specific xlo/ylo outflow correction after each stage, and blends `Q_cme` with the same Shu-Osher coefficients used for the MHD conserved variables.
+- `Verified` The driver updates `Q_cme` in every SSP-RK3 stage. It accounts for open low faces before clipping roundoff and uses the same stage weights as the fluid update.
 
 ## Flux Formula
 - `Verified`: The tracer uses the already-computed density mass flux `F_rho` at each face.
@@ -31,7 +31,7 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 - `Verified`: The wind-tunnel cloud tracer is derived from the existing smoothed density profile rather than copied from the geometric smoothing function alone.
 - `Verified`: For a mixed cell with `rho = (1-S) * rho_w + S * rho_cloud`, the code interprets the components as `rho_cme = S * rho_cloud`, `rho_ambient = (1-S) * rho_w`, and `C_cme = rho_cme / rho`.
 - `Verified`: This construction gives `C_cme ~ 1` inside the dense cloud core, `C_cme ~ 0` in the ambient wind, and an interpretable mixed interface across the smoothed transition.
-- `Verified`: The ambient wind prescribed at the `xhi` inflow boundary uses `C_cme = 0`.
+- `Verified` The ambient wind carries zero tracer fraction at xlo for the CME surrogate and at xhi for the other wind cases.
 - `Verified`: The tracer initializer now follows the physical square-domain metadata, so translated domains with identical relative cloud placement produce identical tracer arrays and only shifted coordinate metadata.
 - `Verified`: Problems without cloud/CME material leave the tracer disabled and keep `cme_fraction = 0`.
 
@@ -43,7 +43,7 @@ This page records the passive material-tracking contract added for cloud/CME-ori
 - `Verified`: `tests/fortran/test_tracer.f90` checks ghost-cell values, mixed inflow/periodic corner behavior, and the resulting boundary face tracer fluxes.
 
 ## Open-Boundary Budget Contract
-- `Verified`: `src/mhd_tracer.f90::compute_tracer_boundary_budget` evaluates the signed tracer contribution of each physical boundary during a stage update using the production xhi/yhi face fluxes plus the same xlo/ylo boundary-correction terms applied to `Q_cme`.
+- `Verified` In `src/mhd_tracer.f90::apply_tracer_boundary_fluxes`, the signed budget uses the same low-face transport added to `Q_cme` and the high-face fluxes used by `update_conserved`. At prescribed low faces, positive mass flux uses the prescribed fraction and negative mass flux uses the adjacent interior fraction.
 - `Verified`: `src/mhd_driver.f90::run_simulation` accumulates the per-step tracer boundary transport with the same SSP-RK3 weights used by the solution update, namely `1/6`, `1/6`, and `2/3` for the three stage operators.
 - `Verified`: The signed cumulative net tracer boundary transport satisfies the discrete contract `M(t) - M(0) = net_domain_mass_change` up to roundoff in the tracked open-boundary regressions.
 

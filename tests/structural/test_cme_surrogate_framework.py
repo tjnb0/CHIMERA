@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from scripts import cme_surrogate
+from scripts import cme_surrogate, run_cme_surrogate_ensemble
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -108,6 +109,89 @@ def _manifest_row():
     return manifest.iloc[0].to_dict()
 
 
+TEST_SOLVER = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+
+
+def _write_parameters(experiment_dir, row):
+    paths = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])
+    cme_surrogate.write_text_atomic(experiment_dir / "solver.sha256", TEST_SOLVER + "\n")
+    payload = {**cme_surrogate.build_parameter_payload(row), "solver_sha256": TEST_SOLVER}
+    cme_surrogate.write_json_atomic(paths["parameters_file"], payload)
+
+
+@pytest.mark.parametrize("changed", ["legacy", "solver", "parameters", "inputs", "index", "orphan"])
+def test_resume_checks_whole_experiment_before_launch(tmp_path, monkeypatch, capsys, changed):
+    manifest, _ = cme_surrogate.build_manifest_tables(_config_with_resolution())
+    manifest = manifest.iloc[:2]
+    manifest.to_csv(tmp_path / "manifest.csv", index=False)
+    experiment = tmp_path / "experiment"
+    index = cme_surrogate.initialize_run_index(manifest, experiment)
+    row = manifest.iloc[0].to_dict()
+    paths = cme_surrogate.case_run_paths(experiment, row["case_id"])
+    _write_parameters(experiment, row)
+    _write_fake_probe_h5(paths["probe_h5"], offset=0.0)
+    index.loc[0, "status"] = "completed"
+    index.loc[0, "solver_sha256"] = TEST_SOLVER
+    (tmp_path / "chimera").write_bytes(Path(sys.executable).read_bytes())
+    if changed == "legacy":
+        (experiment / "solver.sha256").unlink()
+        cme_surrogate.write_json_atomic(paths["parameters_file"], cme_surrogate.build_parameter_payload(row))
+        index = index.drop(columns="solver_sha256")
+    elif changed == "solver":
+        (tmp_path / "chimera").write_bytes(b"different build")
+    elif changed in ("parameters", "inputs"):
+        payload = json.loads(paths["parameters_file"].read_text())
+        if changed == "parameters":
+            payload["solver_sha256"] = "0" * 64
+        else:
+            payload["U_sw"] += 0.1
+        cme_surrogate.write_json_atomic(paths["parameters_file"], payload)
+    elif changed == "index":
+        index.loc[1, "parameter_hash"] = "old design"
+    elif changed == "orphan":
+        paths["parameters_file"].unlink()
+    index.to_csv(experiment / "run_index.csv", index=False)
+    before = {p: p.read_bytes() for p in experiment.rglob("*") if p.is_file()}
+    monkeypatch.setattr(run_cme_surrogate_ensemble, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(cme_surrogate, "execute_case_worker", lambda *a, **kw: pytest.fail("launched a case"))
+    monkeypatch.setattr(sys, "argv", ["runner", "--manifest", str(tmp_path / "manifest.csv"),
+                                     "--experiment", str(experiment), "--resume", "--limit", "1"])
+    with pytest.raises(SystemExit):
+        run_cme_surrogate_ensemble.main()
+    assert "fresh" in capsys.readouterr().err
+    if changed == "legacy":
+        monkeypatch.setattr(sys, "argv", [*sys.argv, "--verify"])
+        with pytest.raises(SystemExit):
+            run_cme_surrogate_ensemble.main()
+        assert "fresh" in capsys.readouterr().err
+    assert before == {p: p.read_bytes() for p in experiment.rglob("*") if p.is_file()}
+
+
+def test_pilot_rejects_incompatible_build_before_reusing_cache(tmp_path, monkeypatch):
+    (tmp_path / "chimera").write_bytes(b"different build")
+    config = _config_with_resolution()
+    row = cme_surrogate.build_pilot_cases_table(config).iloc[0].to_dict()
+    _write_parameters(tmp_path / "pilot", row)
+    monkeypatch.setattr(cme_surrogate, "execute_case_worker", lambda *a, **kw: pytest.fail("launched a case"))
+    with pytest.raises(ValueError, match="fresh"):
+        cme_surrogate.run_resolution_pilot(config, tmp_path, tmp_path)
+
+
+def test_verify_cannot_relabel_old_completed_outputs(tmp_path):
+    row = _manifest_row()
+    paths = cme_surrogate.case_run_paths(tmp_path, row["case_id"])
+    _write_parameters(tmp_path, row)
+    (tmp_path / "solver.sha256").write_text("0" * 64)
+    cme_surrogate.write_json_atomic(paths["status_file"], {
+        "status": "completed", "quality_pass": True, "field_h5_deleted_after_postprocess": True,
+    })
+    _write_fake_probe_h5(paths["probe_h5"], offset=0.0)
+    record = cme_surrogate.validate_run(row, tmp_path, stale_after_hours=6.0)
+    assert record["status"] == "stale"
+    assert record["failure_reason"] == "solver_sha256_mismatch"
+    assert not record["quality_pass"]
+
+
 def test_manifest_generation_is_deterministic_and_single_cohort():
     config = _config_with_resolution()
     manifest_a, derived_a = cme_surrogate.build_manifest_tables(config)
@@ -175,6 +259,92 @@ def test_probe_summary_uses_sensor_grid_center_for_central_probe(tmp_path):
     assert summary["central_probe_arrival_time"] == pytest.approx(5.0)
 
 
+def test_pilot_tracer_centroid_uses_hdf5_yx_order():
+    rho = np.full((4, 4), 2.0)
+    tracer = np.zeros_like(rho)
+    tracer[1, 3] = 0.5
+    result = cme_surrogate._tracer_mass_and_centroid(rho, tracer, domain_min=-1.0, dx=0.5)
+    assert result == pytest.approx((0.25, 0.75, -0.25))
+
+
+@pytest.mark.parametrize(
+    "times",
+    [[0.0, 5.0, np.inf], [0.0, np.nan, 10.0], [0.0, 0.0, 10.0], [0.0, 7.0, 6.0], [[0.0], [5.0], [10.0]]],
+)
+def test_read_probe_file_rejects_invalid_time_axis(tmp_path, times):
+    path = tmp_path / "probes.h5"
+    _write_fake_probe_h5(path, offset=0.0)
+    with h5py.File(path, "r+") as handle:
+        del handle["time/sim_time"]
+        handle["time/sim_time"] = times
+    with pytest.raises(ValueError, match="time"):
+        cme_surrogate.read_probe_file(path)
+
+
+def test_read_probe_file_preserves_native_time_last_samples(tmp_path):
+    path = tmp_path / "probes.h5"
+    _write_fake_probe_h5(path, offset=0.0)
+    values = np.arange(75).reshape(5, 5, 3)
+    with h5py.File(path, "r+") as handle:
+        del handle["signals/By"]
+        handle["signals/By"] = values
+    probe = cme_surrogate.read_probe_file(path)
+    np.testing.assert_array_equal(probe["signals"]["By"], values.transpose(2, 0, 1))
+
+
+def test_native_probe_cube_with_five_samples_uses_writer_order(tmp_path):
+    path = tmp_path / "probes.h5"
+    _write_fake_probe_h5(path, offset=0.0)
+    values = np.arange(125).reshape(5, 5, 5)
+    with h5py.File(path, "r+") as handle:
+        handle["metadata/sampling_mode"] = np.bytes_("native_timestep")
+        del handle["time/sim_time"]
+        handle["time/sim_time"] = np.arange(5)
+        for channel in cme_surrogate.DATASET_SIGNAL_ORDER:
+            del handle["signals"][channel]
+            handle["signals"][channel] = values
+    probe = cme_surrogate.read_probe_file(path)
+    np.testing.assert_array_equal(probe["signals"]["By"], np.moveaxis(values, -1, 0))
+
+
+@pytest.mark.parametrize("problem", ["truncated", "shifted", "nonfinite"])
+def test_probe_grid_matches_the_requested_case(tmp_path, problem):
+    path = tmp_path / "probes.h5"
+    _write_fake_probe_h5(path, offset=0.0)
+    with h5py.File(path, "r+") as handle:
+        if problem == "truncated":
+            handle["time/sim_time"][-1] = 9.5
+        else:
+            handle["sensor_x"][0, 0] = np.inf if problem == "nonfinite" else 1.0
+    with pytest.raises(ValueError, match="sensor|times"):
+        cme_surrogate.load_completed_case_signals({**_manifest_row(), "probe_h5": str(path)})
+
+
+@pytest.mark.parametrize("shape", [(3, 5), (3, 4, 5), (5, 4, 3), (5, 5, 4)])
+def test_read_probe_file_rejects_malformed_channel(tmp_path, shape):
+    path = tmp_path / "probes.h5"
+    _write_fake_probe_h5(path, offset=0.0)
+    with h5py.File(path, "r+") as handle:
+        del handle["signals/By"]
+        handle["signals/By"] = np.zeros(shape)
+    with pytest.raises(ValueError, match="By"):
+        cme_surrogate.read_probe_file(path)
+
+
+def test_validate_run_rejects_nonfinite_off_center_signal(tmp_path):
+    row = _manifest_row()
+    _write_parameters(tmp_path, row)
+    paths = cme_surrogate.case_run_paths(tmp_path, row["case_id"])
+    _write_fake_field_h5(paths["field_h5"])
+    _write_fake_probe_h5(paths["probe_h5"], offset=0.0)
+    with h5py.File(paths["probe_h5"], "r+") as handle:
+        handle["signals/By"][1, 0, 4] = np.nan
+    record = cme_surrogate.validate_run(row, tmp_path, stale_after_hours=6.0)
+    assert record["status"] == "corrupted"
+    assert record["failure_reason"].startswith("probe_validation_failed")
+    assert "By" in record["failure_reason"]
+
+
 def test_stale_running_incomplete_and_failed_detection(tmp_path):
     config = _config_with_resolution()
     manifest, _ = cme_surrogate.build_manifest_tables(config)
@@ -194,7 +364,7 @@ def test_stale_running_incomplete_and_failed_detection(tmp_path):
     running_row["parameter_hash"] = cme_surrogate.parameter_hash(running_row)
     running_paths = cme_surrogate.case_run_paths(experiment_dir, running_row["case_id"])
     running_paths["run_dir"].mkdir(parents=True, exist_ok=True)
-    cme_surrogate.write_json_atomic(running_paths["parameters_file"], cme_surrogate.build_parameter_payload(running_row))
+    _write_parameters(experiment_dir, running_row)
     running_paths["field_h5"].touch()
     cme_surrogate.write_text_atomic(
         running_paths["log_file"],
@@ -219,7 +389,7 @@ def test_stale_running_incomplete_and_failed_detection(tmp_path):
     incomplete_row["parameter_hash"] = cme_surrogate.parameter_hash(incomplete_row)
     incomplete_paths = cme_surrogate.case_run_paths(experiment_dir, incomplete_row["case_id"])
     incomplete_paths["run_dir"].mkdir(parents=True, exist_ok=True)
-    cme_surrogate.write_json_atomic(incomplete_paths["parameters_file"], cme_surrogate.build_parameter_payload(incomplete_row))
+    _write_parameters(experiment_dir, incomplete_row)
     cme_surrogate.write_json_atomic(
         incomplete_paths["status_file"],
         {
@@ -239,7 +409,7 @@ def test_stale_running_incomplete_and_failed_detection(tmp_path):
     failed_row["parameter_hash"] = cme_surrogate.parameter_hash(failed_row)
     failed_paths = cme_surrogate.case_run_paths(experiment_dir, failed_row["case_id"])
     failed_paths["run_dir"].mkdir(parents=True, exist_ok=True)
-    cme_surrogate.write_json_atomic(failed_paths["parameters_file"], cme_surrogate.build_parameter_payload(failed_row))
+    _write_parameters(experiment_dir, failed_row)
     cme_surrogate.write_json_atomic(
         failed_paths["status_file"],
         {
@@ -337,6 +507,9 @@ def test_execute_case_worker_creates_and_updates_heartbeat(tmp_path, monkeypatch
 
     paths = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])
     heartbeat = json.loads(paths["heartbeat_file"].read_text())
+    assert (experiment_dir / "solver.sha256").read_text().strip() == TEST_SOLVER
+    assert json.loads(paths["parameters_file"].read_text())["solver_sha256"] == TEST_SOLVER
+    assert result["solver_sha256"] == TEST_SOLVER
     assert paths["heartbeat_file"].exists()
     assert heartbeat["case_id"] == row["case_id"]
     assert heartbeat["command"].endswith(str(fake_child))
@@ -690,7 +863,7 @@ def test_validate_run_backfills_missing_plot_artifacts(tmp_path):
     probe_h5 = Path(record["probe_h5"])
     _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
     _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
-    cme_surrogate.write_json_atomic(Path(record["parameters_file"]), cme_surrogate.build_parameter_payload(row))
+    _write_parameters(experiment_dir, row)
     cme_surrogate.write_text_atomic(Path(record["log_file"]), _completion_log_line(float(row["t_final"])))
     cme_surrogate.write_json_atomic(
         Path(record["status_file"]),
@@ -726,7 +899,7 @@ def test_validate_run_allows_intentionally_deleted_field_h5(tmp_path):
     probe_h5 = Path(record["probe_h5"])
     _write_fake_field_h5(field_h5, final_time=float(row["t_final"]))
     _write_fake_probe_h5(probe_h5, offset=0.0, final_time=float(row["t_final"]))
-    cme_surrogate.write_json_atomic(Path(record["parameters_file"]), cme_surrogate.build_parameter_payload(row))
+    _write_parameters(experiment_dir, row)
     cme_surrogate.write_text_atomic(Path(record["log_file"]), _completion_log_line(float(row["t_final"])))
 
     completed = cme_surrogate.validate_run(row, experiment_dir, stale_after_hours=6.0)
@@ -747,6 +920,7 @@ def test_validate_run_allows_intentionally_deleted_field_h5(tmp_path):
 def test_execute_case_worker_can_delete_field_h5_after_postprocess(tmp_path):
     row = _manifest_row()
     experiment_dir = tmp_path / "experiment"
+    _write_parameters(experiment_dir, row)
     run_dir = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])["run_dir"]
     run_dir.mkdir(parents=True, exist_ok=True)
     field_h5 = run_dir / "fields.h5"
@@ -801,6 +975,7 @@ def test_execute_case_worker_can_delete_field_h5_after_postprocess(tmp_path):
 def test_execute_case_worker_retains_field_h5_by_default(tmp_path):
     row = _manifest_row()
     experiment_dir = tmp_path / "experiment"
+    _write_parameters(experiment_dir, row)
     run_dir = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])["run_dir"]
     run_dir.mkdir(parents=True, exist_ok=True)
     field_h5 = run_dir / "fields.h5"
@@ -868,6 +1043,8 @@ def test_consolidation_creates_single_dataset_h5(tmp_path):
     run_records = []
     for index, row in enumerate(manifest.to_dict(orient="records")):
         record = cme_surrogate.build_pending_record(row, experiment_dir)
+        _write_parameters(experiment_dir, row)
+        record["solver_sha256"] = TEST_SOLVER
         _write_fake_probe_h5(Path(record["probe_h5"]), offset=float(index) * 0.1)
         record.update(
             {
@@ -880,22 +1057,26 @@ def test_consolidation_creates_single_dataset_h5(tmp_path):
         run_records.append(record)
     cme_surrogate.write_dataframe_atomic(pd.DataFrame(run_records, columns=cme_surrogate.RUN_INDEX_COLUMNS), experiment_dir / "run_index.csv")
 
-    subprocess.run(
-        [
-            str(REPO_ROOT / ".venv" / "bin" / "python"),
-            str(REPO_ROOT / "scripts" / "consolidate_cme_surrogate_dataset.py"),
-            "--experiment",
-            str(experiment_dir),
-            "--manifest",
-            str(manifest_path),
-        ],
-        cwd=str(REPO_ROOT),
-        check=True,
-    )
+    command = [
+        sys.executable, str(REPO_ROOT / "scripts" / "consolidate_cme_surrogate_dataset.py"),
+        "--experiment", str(experiment_dir), "--manifest", str(manifest_path),
+    ]
+    subprocess.run(command, cwd=REPO_ROOT, check=True)
 
     dataset_path = experiment_dir / "dataset" / "dataset.h5"
     assert dataset_path.exists(), f"Missing consolidated dataset: {dataset_path}"
     with h5py.File(dataset_path, "r") as handle:
+        assert handle.attrs["solver_sha256"] == TEST_SOLVER
         assert handle["signals"].shape == (3, 8, 5, 5, 7)
         channel_names = [name.decode("utf-8") if isinstance(name, bytes) else str(name) for name in handle["channel_names"][()]]
         assert channel_names == cme_surrogate.DATASET_SIGNAL_ORDER
+
+    original = dataset_path.read_bytes()
+    mismatched = Path(run_records[1]["parameters_file"])
+    payload = json.loads(mismatched.read_text())
+    payload["solver_sha256"] = "0" * 64
+    cme_surrogate.write_json_atomic(mismatched, payload)
+    rejected = subprocess.run([*command, "--include-flagged"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert rejected.returncode != 0
+    assert "solver_sha256_mismatch" in rejected.stderr
+    assert dataset_path.read_bytes() == original

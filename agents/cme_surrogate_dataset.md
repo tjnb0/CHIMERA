@@ -2,6 +2,27 @@
 
 This document records the first-version CME-surrogate dataset workflow that was verified in this workspace on 2026-06-24.
 
+## Boundary verification and downstream use
+
+The inlet regression in `tests/physics/test_cme_surrogate_case.py::test_fast_cme_inlet_and_late_probe_signals` uses the five inputs from `case_000124`. Keep the cloud at x = −2, the sensor center at x = 2 and the cell size at 0.125. The 48² and 72² boxes both end at x = 3. The regression checks the inlet field and compares all 25 probes over the last quarter of the run.
+
+For a longer check, run the same inputs to t = 16 on 64² [−3, 5]² and 96² [−7, 5]². These measurements compare the original `60ed5bd` build with the corrected open-face update using one OpenMP thread.
+
+| Quantity | Original | Corrected |
+| --- | ---: | ---: |
+| Peak absolute By along the 64² inlet at t = 16 | 1.373 | 0.000794 |
+| Mean absolute face divergence over the 64² domain at t = 16 | 0.01686 | 1.84e−14 |
+| RMS difference in Bx between boxes at the probes | 0.20056 | 0.00276 |
+| RMS difference in Vx between boxes at the probes | 0.19847 | 0.00223 |
+
+RMS uses the difference between the two boxes for each build, over 25 probes and times 12.01 through 16 at intervals of 0.01. The longer box also changes the period in y. These differences measure sensitivity to box size. Periodic returns and reflections from prescribed inflow or zero-gradient outflow can still affect a signal. Check the intended time window and resolution before using a smaller production domain.
+
+Use fresh pilot and ensemble directories for the corrected solver. The portable manifest retains its design-only `parameter_hash`. Starting the first case records the executable's SHA-256 in `solver.sha256`. Each launched case also records `solver_sha256` in `parameters.json`, `status.json` and the run index. A pending-only dry run leaves the build undecided. A rebuilt binary with different bytes needs a fresh directory, even if the source commit is unchanged. Record the GitHub commit and build environment separately.
+
+Resume and pilot reuse check the executable and existing case metadata before launching work. Verification and consolidation compare the recorded identities offline. Keep the entire experiment directory together when moving it. Existing unversioned results cannot be safely assigned a build. Inspect a single case with `scripts/validate_cme_surrogate_run.py --case-id` to diagnose a stale record. A restart flag or `--include-flagged` cannot bypass these checks. Exported datasets carry the build digest in the HDF5 root attribute `solver_sha256` and in `dataset_summary.json`.
+
+The pilot computes the tracer centroid from columns for x and rows for y. Run validation and export check increasing finite sample times from zero through the requested final time, the requested 5×5 sensor grid and finite samples in all seven channels. The native Fortran writer stores time last as read by h5py. For five samples, the reader uses `metadata/sampling_mode=native_timestep` to distinguish a native cube from a time-first fixture.
+
 ## Scope
 - `Verified`: The solver case is a controlled MHD surrogate, not a realistic CME model.
 - `Verified`: The ML target is `simulation parameters -> 5x5 probe time-series signals`.
@@ -105,8 +126,8 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 ```
 
 ## Run-Index Contract
-- `Verified`: `outputs/cme_surrogate_v1/run_index.csv` stores:
-  `case_id`, `split`, `parameter_hash`, `status`, `completion_fraction`, `started_at`, `finished_at`, `wall_time_s`, `exit_code`, `run_dir`, `command_file`, `log_file`, `parameters_file`, `status_file`, `field_h5`, `probe_h5`, `final_time_target`, `final_time_reached`, `n_probe_samples`, `n_field_snapshots`, `min_rho`, `min_pressure`, `min_cme_fraction`, `max_cme_fraction`, `tracer_mass_closure_error`, `max_avg_abs_divB`, `central_probe_arrival_time`, `quality_pass`, `failure_reason`, `all_required_probe_channels`, `central_probe_detects_tracer`, `peak_central_density`, `peak_central_pressure`, `peak_central_dynamic_pressure`, `peak_central_bmag`, `central_tracer_fluence`.
+- New `run_index.csv` files include
+  `case_id`, `split`, `parameter_hash`, `solver_sha256`, `status`, `completion_fraction`, `started_at`, `finished_at`, `wall_time_s`, `exit_code`, `run_dir`, `command_file`, `log_file`, `parameters_file`, `status_file`, `heartbeat_file`, `field_h5`, `probe_h5`, `final_time_target`, `final_time_reached`, `n_probe_samples`, `n_field_snapshots`, `min_rho`, `min_pressure`, `min_cme_fraction`, `max_cme_fraction`, `tracer_mass_closure_error`, `max_avg_abs_divB`, `central_probe_arrival_time`, `quality_pass`, `failure_reason`, `all_required_probe_channels`, `central_probe_detects_tracer`, `peak_central_density`, `peak_central_pressure`, `peak_central_dynamic_pressure`, `peak_central_bmag`, `central_tracer_fluence`.
 - `Verified`: Status categories now include `pending`, `running`, `completed`, `failed`, `incomplete`, `corrupted`, `terminated`, `stalled`, `timeout`, and `stale`.
 - `Verified`: `--status` and `--verify` preserve `terminated`, `stalled`, and `timeout` outcomes so interrupted cases stay visible during recovery.
 - `Verified`: The run-local `status.json` file for completed cases now also records `plot_manifest` and a `plot_files` mapping, even though those plot paths are not part of `run_index.csv`.

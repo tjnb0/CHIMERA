@@ -32,6 +32,12 @@ def main() -> None:
         print(json.dumps(record, indent=2, default=cme_surrogate.json_default))
         return
 
+    try:
+        cme_surrogate.check_experiment_identity(
+            manifest_df, experiment_dir, cme_surrogate.load_run_index(experiment_dir / "run_index.csv")
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     run_index = cme_surrogate.rebuild_run_index(manifest_df, experiment_dir, stale_after_hours=stale_after_hours)
     cme_surrogate.write_verification_report(experiment_dir, run_index)
     print(json.dumps(cme_surrogate.summarize_status_counts(run_index), indent=2))

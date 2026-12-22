@@ -22,6 +22,18 @@ This directory stores the reproducible design artifacts for the first-version CM
 - `chi in [2.0, 5.0]`
 - cohort label: `all`
 
+## Running the corrected solver
+
+Keep the older outputs for comparison. Start a fresh directory for a new build. For example, to run one production case after building CHIMERA, use
+
+```bash
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1_open_edges --new-run --limit 1
+```
+
+Use that same `--experiment` path with `--resume`, `--verify` and the consolidation script. For a fresh resolution pilot, use `--force-pilot --output-dir outputs/cme_surrogate_v1_open_edges` with the design generator. The generator writes design tables alongside the supplied YAML file.
+
+The runner checks the design hash and the SHA-256 of the actual executable. Keep `solver.sha256`, `run_index.csv` and `runs/` together. Older results without a recorded build and runs from different binaries cannot be combined or resumed together. A rebuild that changes the executable bytes requires a fresh directory. The exported `dataset.h5` records `solver_sha256` as a root attribute for downstream projects.
+
 ## Verified Commands
 Generate or refresh the design:
 

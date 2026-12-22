@@ -23,6 +23,49 @@ def _read_probe_cube(dataset, n_time):
     raise AssertionError(f"unexpected probe cube shape: {values.shape}")
 
 
+def test_fast_cme_inlet_and_late_probe_signals(run_sim):
+    # Case 000124, with a nearby inlet to expose the growing disturbance.
+    # Hold dx, xhi, the cloud and all sensors fixed. Expanding the square also
+    # changes the periodic y length, so expect agreement, not equality.
+    speed, beta = 0.7820513676851988, 2.83203670120675
+    ambient_bx = np.sqrt(2.0 / beta)
+    late_times = np.linspace(7.5, 10.0, 251)
+
+    def run_box(n, lower):
+        path = run_sim(
+            problem_type=6, N=n, h5_name=f"fast_{n}.h5",
+            extra_args=[
+                "wind_case=cme_surrogate_v1", "probe_preset=cme_surrogate_v1",
+                f"wind_domain_min={lower}", "wind_domain_max=3",
+                f"wind_u_sw={speed}", "wind_delta_u=1.181993996165693",
+                "wind_chi=4.148724759348094", f"wind_beta={beta}", "wind_b=-0.0984533568844199",
+            ],
+        )
+        with h5py.File(path, "r") as fields:
+            times = fields["time/sim_time"][()]
+            assert np.isclose(times[-1], late_times[-1])
+            for index in np.flatnonzero(times >= late_times[0]):
+                key = f"SNAPSHOT{index+1}"
+                assert np.min(fields["Bx"][key][:, 0]) > 0.0
+                assert np.max(np.abs(fields["By"][key][:, 0])) < 0.05 * ambient_bx
+
+        with h5py.File(path.parent / "probes.h5", "r") as probes:
+            t = probes["time/sim_time"][()]
+            assert t[0] == 0 and t[-1] >= late_times[-1] - 1e-10 and np.all(np.diff(t) > 0)
+            signals = []
+            for channel, scale in (("Bx", ambient_bx), ("Vx", speed)):
+                cube = _read_probe_cube(probes["signals"][channel], len(t))
+                assert cube.shape == (len(t), 5, 5)
+                for trace in cube.reshape(len(t), -1).T:
+                    signals.append(np.interp(late_times, t, trace) / scale)
+            return np.array(signals)
+
+    near = run_box(48, -3)
+    far = run_box(72, -6)
+    # The old copied inlet update produced >15% discrepancies after transit.
+    assert np.max(np.abs(near - far)) < 0.02
+
+
 def test_cme_surrogate_case_generates_probe_outputs(run_sim):
     h5 = run_sim(
         problem_type=6,

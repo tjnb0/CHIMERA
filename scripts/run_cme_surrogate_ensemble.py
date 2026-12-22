@@ -97,15 +97,22 @@ def main() -> None:
     manifest_df = cme_surrogate.load_manifest(manifest_path)
     stale_after_hours = float(cme_surrogate.DEFAULT_DESIGN_CONFIG["stale_after_hours"])
 
+    run_index_path = experiment_dir / "run_index.csv"
+    run_index = cme_surrogate.load_run_index(run_index_path)
+    if not args.inspect_running:
+        offline = args.status or args.verify or args.estimate_only or args.dry_run
+        try:
+            cme_surrogate.check_experiment_identity(
+                manifest_df, experiment_dir, run_index, None if offline else REPO_ROOT / "chimera"
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
     if args.new_run:
         cme_surrogate.ensure_new_run_target(experiment_dir)
         run_index = cme_surrogate.initialize_run_index(manifest_df, experiment_dir)
-    else:
-        run_index_path = experiment_dir / "run_index.csv"
-        if run_index_path.exists():
-            run_index = cme_surrogate.load_run_index(run_index_path)
-        else:
-            run_index = cme_surrogate.rebuild_run_index(manifest_df, experiment_dir, stale_after_hours=stale_after_hours)
+    elif not run_index_path.exists():
+        run_index = cme_surrogate.rebuild_run_index(manifest_df, experiment_dir, stale_after_hours=stale_after_hours)
 
     if args.inspect_running:
         running_summaries = cme_surrogate.inspect_running_cases(

@@ -48,13 +48,15 @@ def main() -> None:
     experiment_dir.mkdir(parents=True, exist_ok=True)
 
     pilot_cases = cme_surrogate.build_pilot_cases_table(config)
-    cme_surrogate.write_dataframe_atomic(pilot_cases, experiment_dir / "pilot_cases.csv")
 
     production_resolution = config.get("production_resolution")
     if args.force_pilot or production_resolution is None:
         if args.skip_pilot:
             raise SystemExit("--skip-pilot requires production_resolution to already be set in design.yaml")
-        pilot_results = cme_surrogate.run_resolution_pilot(config, output_dir, repo_path)
+        try:
+            pilot_results = cme_surrogate.run_resolution_pilot(config, output_dir, repo_path)
+        except ValueError as exc:
+            parser.error(str(exc))
         cme_surrogate.write_dataframe_atomic(pilot_results, experiment_dir / "pilot_results.csv")
         config["production_resolution"] = cme_surrogate.choose_production_resolution(pilot_results)
         cme_surrogate.save_design_config(config, config_path)
@@ -62,6 +64,7 @@ def main() -> None:
         cme_surrogate.write_dataframe_atomic(pilot_cases.iloc[0:0].copy(), experiment_dir / "pilot_results.csv")
 
     manifest, derived = cme_surrogate.build_manifest_tables(config)
+    cme_surrogate.write_dataframe_atomic(pilot_cases, experiment_dir / "pilot_cases.csv")
     cme_surrogate.write_dataframe_atomic(manifest, experiment_dir / "manifest.csv")
     cme_surrogate.write_dataframe_atomic(derived, experiment_dir / "derived_parameters.csv")
     cme_surrogate.save_design_config(config, config_path)

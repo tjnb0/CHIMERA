@@ -30,7 +30,7 @@ This page records solver behaviors, data semantics, and protected artifacts that
 - `Verified`: The cumulative tracer open-boundary budget is an SSP-RK3-weighted sum of the stage boundary operators, using weights `1/6`, `1/6`, and `2/3` for the three stage evaluations in `src/mhd_driver.f90::run_simulation`.
 - `Verified`: Default compile-time choices are `RIEMANN_RUSANOV`, `LIMITER_MC`, `useSlopeLimiting=.true.`, and `fallback_2_MOOD=.true.` from `src/mhd_config.f90`. The test suite is primarily evidence for this default configuration.
 - `Verified`: `src/mhd_flux.f90::compute_fluxes` supports `Rusanov`, `HLLE`, and `HLLD`; `HLLD` includes several degeneracy guards and per-interface fallbacks to simpler fluxes.
-- `Verified`: Magnetic divergence control is constrained transport: `src/mhd_flux.f90::constrained_transport` assembles corner `Ez` from `flux_By_X` and `flux_Bx_Y`, then updates `b_x` and `b_y` through `src/mhd_field_ops.f90::compute_curl_2d(-Ez, ...)`.
+- `Verified` In `src/mhd_flux.f90::constrained_transport`, the same corner electric field updates both adjacent magnetic faces through the backward curl of `-Ez`. The driver advances the low normal faces with the same SSP-RK3 weights as the high faces. Both primitive recovery and the divergence diagnostic use those faces.
 - `Verified`: `src/mhd_field_ops.f90::compute_divB` is diagnostic-only. It is printed in `src/mhd_driver.f90::run_simulation` but does not feed back into the evolution.
 
 ## Positivity, Floors, And Guards
@@ -42,14 +42,14 @@ This page records solver behaviors, data semantics, and protected artifacts that
 - `Inferred`: Because primitive recovery can floor thermal pressure after `Energy` is already stored, primitives can temporarily cease to be a strict algebraic inverse of the stored conserved energy.
 
 ## Boundary And Output Semantics
-- `Verified`: Built-in problems now use periodic BCs (`problem_type` 1, 2, 3, 5), outflow BCs (`problem_type` 4), and mixed outflow/inflow/periodic BCs (`problem_type` 6 with `xlo=outflow`, `xhi=inflow`, `ylo/yhi=periodic`).
+- `Verified` Problems 1, 2, 3 and 5 are periodic. Problem 4 uses outflow on all sides. Problem 6 is periodic in y. Its CME surrogate prescribes xlo inflow and xhi outflow. The other wind cases reverse those x boundaries.
 - `Verified`: For `problem_type=6`, omitting `wind_case` must preserve the original baseline exactly; `wind_case=baseline` is an explicit alias for the same physical setup.
 - `Verified`: `fill_ghost_cells()` implements periodic wrap, outflow zero-gradient copy, and fixed/inflow ghost fill through an optional `f_ambient` argument. `BC_FIXED` and `BC_INFLOW` now require a prescribed primitive state rather than silently degrading to outflow.
 - `Verified`: Tracer boundaries follow the same geometry and corner precedence as the primitive-state boundaries: periodic wraps the tracer, outflow uses zero-gradient tracer state, and fixed/inflow boundaries require an explicit prescribed tracer fraction.
-- `Verified`: Nonperiodic conserved updates are asymmetric by design: `src/mhd_flux.f90::update_conserved` handles xlo/ylo incoming-flux logic, while `src/mhd_driver.f90::run_simulation` adds explicit xlo/ylo outflow boundary corrections after each RK stage.
+- `Verified` The main flux arrays hold high faces. At each stage `src/mhd_driver.f90::finish_stage` applies open low-face fluxes and shares the resulting induction and mass fluxes with constrained transport and tracer advection.
 - `Verified`: `src/mhd_write_h5.f90::write_prims_to_hdf5` writes groups `rho`, `P`, `Bx`, `By`, `Vx`, `Vy`, `time`, and `parameters`, with `time/sim_time` and parameter datasets `gamma`, `M_s`, and `beta`.
 - `Verified`: `domain_metadata` must report `domain_min`, `domain_max`, `domain_length`, `N`, and `dx`; wind-tunnel metadata must report the named case, geometry, ambient state, Mach numbers, `beta`, ram pressure, cloud-crushing time, final time, and boundary names.
-- `Verified`: For `problem_type=6`, the prescribed ambient inflow tracer fraction is `0`, so ambient wind entering through `xhi` is tracer free.
+- `Verified` The prescribed ambient wind has zero tracer fraction. The sign of the local mass flux selects the donor, including during backflow.
 - `Verified`: Tracer metadata documents the dataset name, intended range, evolved conserved quantity, ambient inflow fraction, enabled flag, clipping diagnostics, and the exact `t=0` `initial_tracer_mass`.
 - `Verified`: `cme_fraction_budget` stores cumulative signed domain-mass changes from `xlo`, `xhi`, `ylo`, `yhi`, plus their net sum, all aligned with `time/sim_time`.
 - `Verified`: The first written snapshot is not the initial condition. Output buffering begins only when `t >= outputCount*tOut`, so the earliest snapshot is near `tOut = 0.01`.

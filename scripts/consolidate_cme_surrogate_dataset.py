@@ -32,6 +32,7 @@ def compact_summary(summary: dict[str, object]) -> dict[str, object]:
         "derived_parameter_names": summary.get("derived_parameter_names"),
         "time_grid_size": len(summary.get("time_grid", [])),
         "dataset": {
+            "solver_sha256": dataset.get("solver_sha256"),
             "n_cases": dataset.get("n_cases", 0),
             "path": dataset.get("path", ""),
             "quality_filtered": dataset.get("quality_filtered", True),
@@ -53,11 +54,18 @@ def main() -> None:
 
     experiment_dir = Path(args.experiment)
     dataset_dir = experiment_dir / "dataset"
-    dataset_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_df = cme_surrogate.load_manifest(args.manifest)
     derived_df = pd.read_csv(Path(args.manifest).with_name("derived_parameters.csv"))
     run_index = cme_surrogate.load_run_index(experiment_dir / "run_index.csv")
+    try:
+        solver = cme_surrogate.check_experiment_identity(manifest_df, experiment_dir, run_index)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not solver or run_index.empty:
+        parser.error("No versioned runs found for consolidation.")
+    if len(manifest_df[["t_final", "Nt", "R0", "x_sensor_center", "y_sensor_center"]].drop_duplicates()) != 1:
+        parser.error("Consolidation requires a common time grid and sensor layout.")
     merged = manifest_df.merge(run_index, on=["case_id", "parameter_hash"], how="left", suffixes=("", "_run"))
     if "split_run" in merged.columns:
         merged["split"] = merged["split"].fillna(merged["split_run"])
@@ -100,19 +108,23 @@ def main() -> None:
     sensor_y = None
 
     for row_index, row in enumerate(dataset_rows.to_dict(orient="records")):
+        row["probe_h5"] = cme_surrogate.case_run_paths(experiment_dir, row["case_id"])["probe_h5"]
         probe = cme_surrogate.load_completed_case_signals(row)
         signals[row_index] = cme_surrogate.resample_probe_signals(probe["time"], probe["signals"], target_time).astype(np.float32)
         sensor_x = probe["sensor_x"]
         sensor_y = probe["sensor_y"]
 
     if sensor_x is None:
-        sensor_x, sensor_y = cme_surrogate.sensor_layout(float(manifest_df["R0"].iloc[0]))
+        first = manifest_df.iloc[0]
+        sensor_x, sensor_y = cme_surrogate.sensor_layout(first["R0"], first["x_sensor_center"], first["y_sensor_center"])
 
+    dataset_dir.mkdir(parents=True, exist_ok=True)
     output_path = dataset_dir / "dataset.h5"
     for legacy_path in (dataset_dir / "train.h5", dataset_dir / "validation.h5", dataset_dir / "test.h5"):
         if legacy_path.exists():
             legacy_path.unlink()
     with h5py.File(output_path, "w") as handle:
+        handle.attrs["solver_sha256"] = solver
         handle.create_dataset("inputs", data=inputs, dtype=np.float32)
         handle.create_dataset("derived_parameters", data=derived, dtype=np.float32)
         handle.create_dataset("signals", data=signals, dtype=np.float32)
@@ -129,6 +141,7 @@ def main() -> None:
         write_string_array(q_group, "failure_reason", failure_reason)
 
     summary["dataset"] = {
+        "solver_sha256": solver,
         "n_cases": int(len(dataset_rows)),
         "path": str(output_path),
         "quality_filtered": not args.include_flagged,

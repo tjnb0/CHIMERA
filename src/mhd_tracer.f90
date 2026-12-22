@@ -1,6 +1,6 @@
 module mhd_tracer
     use mhd_config
-    use mhd_init, only: N, Nsnap_max, dx, vol, problem_type, rho, Mass, vx, vy, &
+    use mhd_init, only: N, Nsnap_max, dx, vol, problem_type, rho, Mass, &
                         wind_density_contrast, wind_ambient_rho
     use mhd_bc, only: fill_ghost_cells
     use mhd_derivatives, only: compute_gradients, apply_slope_limiter, reconstruction
@@ -54,12 +54,11 @@ module mhd_tracer
     public :: sync_cell_cme_fraction_from_conserved
     public :: compute_tracer_stage_fluxes
     public :: compute_tracer_fluxes_from_mass_flux
-    public :: compute_tracer_boundary_budget
+    public :: apply_tracer_boundary_fluxes
     public :: accumulate_tracer_boundary_budget
     public :: update_tracer_state
     public :: blend_tracer_state
     public :: clip_tracer_roundoff_local
-    public :: apply_tracer_xlo_ylo_boundary_corrections
     public :: record_tracer_snapshot
 
 contains
@@ -276,35 +275,6 @@ contains
     end subroutine compute_tracer_fluxes_from_mass_flux
 
 
-    subroutine compute_tracer_boundary_budget(dt_stage, xlo_change, xhi_change, ylo_change, yhi_change)
-        real(8), intent(in) :: dt_stage
-        real(8), intent(out) :: xlo_change, xhi_change, ylo_change, yhi_change
-
-        xlo_change = 0.0d0
-        xhi_change = 0.0d0
-        ylo_change = 0.0d0
-        yhi_change = 0.0d0
-
-        if (.not. tracer_enabled) return
-
-        if (bc_xlo == BC_OUTFLOW) then
-            xlo_change = dt_stage * dx * sum(rho(1, 1:N) * cme_fraction(1, 1:N) * vx(1, 1:N))
-        end if
-
-        if (bc_xhi /= BC_PERIODIC) then
-            xhi_change = -dt_stage * dx * sum(flux_Q_cme_X(N, 1:N))
-        end if
-
-        if (bc_ylo == BC_OUTFLOW) then
-            ylo_change = dt_stage * dx * sum(rho(1:N, 1) * cme_fraction(1:N, 1) * vy(1:N, 1))
-        end if
-
-        if (bc_yhi /= BC_PERIODIC) then
-            yhi_change = -dt_stage * dx * sum(flux_Q_cme_Y(1:N, N))
-        end if
-    end subroutine compute_tracer_boundary_budget
-
-
     subroutine accumulate_tracer_boundary_budget(xlo_change, xhi_change, ylo_change, yhi_change)
         real(8), intent(in) :: xlo_change, xhi_change, ylo_change, yhi_change
 
@@ -318,6 +288,38 @@ contains
     end subroutine accumulate_tracer_boundary_budget
 
 
+    subroutine apply_tracer_boundary_fluxes(dt_stage, mass_xlo, mass_ylo, xlo_change, xhi_change, ylo_change, yhi_change)
+        real(8), intent(in) :: dt_stage, mass_xlo(N), mass_ylo(N)
+        real(8), intent(out) :: xlo_change, xhi_change, ylo_change, yhi_change
+        real(8) :: transport(N)
+
+        xlo_change = 0.0d0; xhi_change = 0.0d0
+        ylo_change = 0.0d0; yhi_change = 0.0d0
+        if (.not. tracer_enabled) return
+
+        ! Low faces are absent from the high-face flux arrays. Use the
+        ! actual mass-flux sign, including backflow at a prescribed inlet.
+        if (bc_xlo /= BC_PERIODIC) then
+            transport = mass_xlo * cme_fraction(1,:)
+            if (bc_xlo == BC_INFLOW .or. bc_xlo == BC_FIXED) then
+                where (mass_xlo > 0.0d0) transport = mass_xlo * cme_fraction_ambient(1,:)
+            end if
+            Q_cme(1,:) = Q_cme(1,:) + dt_stage * dx * transport
+            xlo_change = dt_stage * dx * sum(transport)
+        end if
+        if (bc_ylo /= BC_PERIODIC) then
+            transport = mass_ylo * cme_fraction(:,1)
+            if (bc_ylo == BC_INFLOW .or. bc_ylo == BC_FIXED) then
+                where (mass_ylo > 0.0d0) transport = mass_ylo * cme_fraction_ambient(:,1)
+            end if
+            Q_cme(:,1) = Q_cme(:,1) + dt_stage * dx * transport
+            ylo_change = dt_stage * dx * sum(transport)
+        end if
+        if (bc_xhi /= BC_PERIODIC) xhi_change = -dt_stage * dx * sum(flux_Q_cme_X(N,:))
+        if (bc_yhi /= BC_PERIODIC) yhi_change = -dt_stage * dx * sum(flux_Q_cme_Y(:,N))
+    end subroutine apply_tracer_boundary_fluxes
+
+
     subroutine update_tracer_state(dt_stage)
         real(8), intent(in) :: dt_stage
 
@@ -326,23 +328,6 @@ contains
         call update_conserved(Q_cme, flux_Q_cme_X, flux_Q_cme_Y, dx, dt_stage, N, N)
         call apply_tracer_roundoff_clipping()
     end subroutine update_tracer_state
-
-
-    subroutine apply_tracer_xlo_ylo_boundary_corrections(dt_stage)
-        real(8), intent(in) :: dt_stage
-
-        if (.not. tracer_enabled) return
-
-        if (bc_xlo == BC_OUTFLOW) then
-            Q_cme(1, 1:N) = Q_cme(1, 1:N) + dt_stage * dx * rho(1, 1:N) * cme_fraction(1, 1:N) * vx(1, 1:N)
-        end if
-
-        if (bc_ylo == BC_OUTFLOW) then
-            Q_cme(1:N, 1) = Q_cme(1:N, 1) + dt_stage * dx * rho(1:N, 1) * cme_fraction(1:N, 1) * vy(1:N, 1)
-        end if
-
-        call apply_tracer_roundoff_clipping()
-    end subroutine apply_tracer_xlo_ylo_boundary_corrections
 
 
     subroutine blend_tracer_state(Q_ref, coeff_ref, coeff_trial)

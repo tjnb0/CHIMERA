@@ -21,6 +21,7 @@ contains
 
         logical :: do_verbose
         real(8) :: t_goal
+        real(8) :: bx_lo(N), by_lo(N), bx_lo_0(N), by_lo_0(N)
         integer :: actual_pct
         real(8) :: tracer_xlo_stage1, tracer_xhi_stage1, tracer_ylo_stage1, tracer_yhi_stage1
         real(8) :: tracer_xlo_stage2, tracer_xhi_stage2, tracer_ylo_stage2, tracer_yhi_stage2
@@ -39,19 +40,24 @@ contains
         allocate(bx_0(N,N), by_0(N,N))
         allocate(Q_cme_0(N,N))
 
+        ! b_x/b_y store the high faces. The open problems start with uniform
+        ! B, but the two low normal faces must subsequently evolve independently.
+        bx_lo = b_x(1,:)
+        by_lo = b_y(:,1)
+
         t              = 0.0d0
         outputCount    = 1
         timeStampCount = 1
 
         if (probes_enabled) then
-            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, gamma, vol, N, N, rho, vx, vy, P)
             call record_probe_sample(t, rho, P - 0.5d0 * (Bx*Bx + By*By), vx, vy, Bx, By)
         end if
 
         do while (t < t_goal)
 
-            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                                gamma, vol, N, N, rho, vx, vy, P)
             inv_rho = 1.0d0 / rho
@@ -68,42 +74,29 @@ contains
 
             Mass_0   = Mass;   Momx_0 = Momx; Momy_0 = Momy
             Energy_0 = Energy; bx_0   = b_x;  by_0   = b_y
+            bx_lo_0 = bx_lo; by_lo_0 = by_lo
             if (tracer_enabled) Q_cme_0 = Q_cme
 
             call compute_stage_fluxes()
-            if (tracer_enabled) call compute_tracer_boundary_budget(dt, tracer_xlo_stage1, tracer_xhi_stage1, &
-                                                                    tracer_ylo_stage1, tracer_yhi_stage1)
-
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            if (tracer_enabled) call update_tracer_state(dt)
-            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
+            call finish_stage(bx_lo, by_lo, tracer_xlo_stage1, tracer_xhi_stage1, tracer_ylo_stage1, tracer_yhi_stage1)
 
-            call apply_xlo_ylo_boundary_corrections()
-            if (tracer_enabled) call apply_tracer_xlo_ylo_boundary_corrections(dt)
-
-            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                                gamma, vol, N, N, rho, vx, vy, P)
             inv_rho = 1.0d0 / rho
 
             call compute_stage_fluxes()
-            if (tracer_enabled) call compute_tracer_boundary_budget(dt, tracer_xlo_stage2, tracer_xhi_stage2, &
-                                                                    tracer_ylo_stage2, tracer_yhi_stage2)
-
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            if (tracer_enabled) call update_tracer_state(dt)
-            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
-
-            call apply_xlo_ylo_boundary_corrections()
-            if (tracer_enabled) call apply_tracer_xlo_ylo_boundary_corrections(dt)
+            call finish_stage(bx_lo, by_lo, tracer_xlo_stage2, tracer_xhi_stage2, tracer_ylo_stage2, tracer_yhi_stage2)
 
             Mass   = 0.75d0*Mass_0   + 0.25d0*Mass
             Momx   = 0.75d0*Momx_0   + 0.25d0*Momx
@@ -111,28 +104,23 @@ contains
             Energy = 0.75d0*Energy_0 + 0.25d0*Energy
             b_x    = 0.75d0*bx_0     + 0.25d0*b_x
             b_y    = 0.75d0*by_0     + 0.25d0*b_y
+            bx_lo  = 0.75d0*bx_lo_0  + 0.25d0*bx_lo
+            by_lo  = 0.75d0*by_lo_0  + 0.25d0*by_lo
             if (tracer_enabled) call blend_tracer_state(Q_cme_0, 0.75d0, 0.25d0)
             call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
 
-            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                                gamma, vol, N, N, rho, vx, vy, P)
             inv_rho = 1.0d0 / rho
 
             call compute_stage_fluxes()
-            if (tracer_enabled) call compute_tracer_boundary_budget(dt, tracer_xlo_stage3, tracer_xhi_stage3, &
-                                                                    tracer_ylo_stage3, tracer_yhi_stage3)
-
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            if (tracer_enabled) call update_tracer_state(dt)
-            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N)
-
-            call apply_xlo_ylo_boundary_corrections()
-            if (tracer_enabled) call apply_tracer_xlo_ylo_boundary_corrections(dt)
+            call finish_stage(bx_lo, by_lo, tracer_xlo_stage3, tracer_xhi_stage3, tracer_ylo_stage3, tracer_yhi_stage3)
 
             Mass   = (1.0d0/3.0d0)*Mass_0   + (2.0d0/3.0d0)*Mass
             Momx   = (1.0d0/3.0d0)*Momx_0   + (2.0d0/3.0d0)*Momx
@@ -140,6 +128,8 @@ contains
             Energy = (1.0d0/3.0d0)*Energy_0 + (2.0d0/3.0d0)*Energy
             b_x    = (1.0d0/3.0d0)*bx_0     + (2.0d0/3.0d0)*b_x
             b_y    = (1.0d0/3.0d0)*by_0     + (2.0d0/3.0d0)*b_y
+            bx_lo  = (1.0d0/3.0d0)*bx_lo_0  + (2.0d0/3.0d0)*bx_lo
+            by_lo  = (1.0d0/3.0d0)*by_lo_0  + (2.0d0/3.0d0)*by_lo
             if (tracer_enabled) call blend_tracer_state(Q_cme_0, 1.0d0/3.0d0, 2.0d0/3.0d0)
             if (tracer_enabled) then
                 call accumulate_tracer_boundary_budget((tracer_xlo_stage1 + tracer_xlo_stage2 + 4.0d0*tracer_xlo_stage3) / 6.0d0, &
@@ -151,14 +141,14 @@ contains
 
             t = t + dt
 
-            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+            call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, gamma, vol, N, N, rho, vx, vy, P)
 
             if (probes_enabled) then
                 call record_probe_sample(t, rho, P - 0.5d0 * (Bx*Bx + By*By), vx, vy, Bx, By)
             end if
 
-            call compute_divB(b_x, b_y, dx, N, N, divB)
+            call compute_divB(b_x, b_y, dx, N, N, divB, bx_lo, by_lo)
 
             if (t >= outputCount * tOut .or. t >= t_goal) then
                 rho_all(outputCount, :, :) = rho
@@ -183,7 +173,7 @@ contains
 
         end do
 
-        call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+        call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
         call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                            gamma, vol, N, N, rho, vx, vy, P)
 
@@ -191,14 +181,36 @@ contains
     end subroutine run_simulation
 
 
-    subroutine apply_xlo_ylo_boundary_corrections()
+    subroutine finish_stage(bx_lo, by_lo, xlo_change, xhi_change, ylo_change, yhi_change)
+        real(8), intent(inout) :: bx_lo(N), by_lo(N)
+        real(8), intent(out) :: xlo_change, xhi_change, ylo_change, yhi_change
+        real(8) :: mass_xlo(N), mass_ylo(N), flux_by_xlo(N), flux_bx_ylo(N)
+
+        ! Use the same low-face Riemann solve for fluid, induction and tracer.
+        ! The primitive fields and tracer fractions still hold the stage inputs.
+        call apply_xlo_ylo_boundary_corrections(mass_xlo, mass_ylo, flux_by_xlo, flux_bx_ylo)
+        call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N, &
+                                   bx_lo, by_lo, flux_by_xlo, flux_bx_ylo)
+        ! Complete both sides of the tracer balance before roundoff clipping.
+        call apply_tracer_boundary_fluxes(dt, mass_xlo, mass_ylo, xlo_change, xhi_change, ylo_change, yhi_change)
+        if (tracer_enabled) call update_tracer_state(dt)
+    end subroutine finish_stage
+
+
+    subroutine apply_xlo_ylo_boundary_corrections(mass_xlo, mass_ylo, flux_by_xlo, flux_bx_ylo)
+        real(8), intent(out) :: mass_xlo(N), mass_ylo(N), flux_by_xlo(N), flux_bx_ylo(N)
+
+        mass_xlo = 0.0d0; mass_ylo = 0.0d0
+        flux_by_xlo = 0.0d0; flux_bx_ylo = 0.0d0
         if (bc_xlo == BC_OUTFLOW) then
             block
                 real(8) :: halfB2_1(N), en_1(N)
                 halfB2_1 = 0.5d0*(Bx(1,:)**2 + By(1,:)**2)
                 en_1 = (P(1,:) - halfB2_1)/(gamma - 1.0d0) &
                      + 0.5d0*rho(1,:)*(vx(1,:)**2 + vy(1,:)**2) + halfB2_1
-                Mass(1,:)   = Mass(1,:)   + dt*dx * rho(1,:)*vx(1,:)
+                flux_by_xlo = vx(1,:)*By(1,:) - vy(1,:)*Bx(1,:)
+                mass_xlo = rho(1,:)*vx(1,:)
+                Mass(1,:)   = Mass(1,:)   + dt*dx * mass_xlo
                 Momx(1,:)   = Momx(1,:)   + dt*dx * (rho(1,:)*vx(1,:)**2 &
                               + P(1,:) - Bx(1,:)**2)
                 Momy(1,:)   = Momy(1,:)   + dt*dx * (rho(1,:)*vx(1,:)*vy(1,:) &
@@ -229,7 +241,9 @@ contains
                                                 Bx_L, Bx_R, By_L, By_R, gamma, 1, N, flux_mass, flux_momx, flux_momy, &
                                                 flux_energy, flux_by)
 
-                Mass(1, :) = Mass(1, :) + dt * dx * flux_mass(1, :)
+                flux_by_xlo = flux_by(1, :)
+                mass_xlo = flux_mass(1, :)
+                Mass(1, :) = Mass(1, :) + dt * dx * mass_xlo
                 Momx(1, :) = Momx(1, :) + dt * dx * flux_momx(1, :)
                 Momy(1, :) = Momy(1, :) + dt * dx * flux_momy(1, :)
                 Energy(1, :) = Energy(1, :) + dt * dx * flux_energy(1, :)
@@ -242,7 +256,9 @@ contains
                 halfB2_1 = 0.5d0*(Bx(:,1)**2 + By(:,1)**2)
                 en_1 = (P(:,1) - halfB2_1)/(gamma - 1.0d0) &
                      + 0.5d0*rho(:,1)*(vx(:,1)**2 + vy(:,1)**2) + halfB2_1
-                Mass(:,1)   = Mass(:,1)   + dt*dx * rho(:,1)*vy(:,1)
+                flux_bx_ylo = vy(:,1)*Bx(:,1) - vx(:,1)*By(:,1)
+                mass_ylo = rho(:,1)*vy(:,1)
+                Mass(:,1)   = Mass(:,1)   + dt*dx * mass_ylo
                 Momy(:,1)   = Momy(:,1)   + dt*dx * (rho(:,1)*vy(:,1)**2 &
                               + P(:,1) - By(:,1)**2)
                 Momx(:,1)   = Momx(:,1)   + dt*dx * (rho(:,1)*vy(:,1)*vx(:,1) &
@@ -273,7 +289,9 @@ contains
                                                 Bx_L, Bx_R, By_L, By_R, gamma, N, 1, flux_mass, flux_momy, flux_momx, &
                                                 flux_energy, flux_bx)
 
-                Mass(:, 1) = Mass(:, 1) + dt * dx * flux_mass(:, 1)
+                flux_bx_ylo = flux_bx(:, 1)
+                mass_ylo = flux_mass(:, 1)
+                Mass(:, 1) = Mass(:, 1) + dt * dx * mass_ylo
                 Momy(:, 1) = Momy(:, 1) + dt * dx * flux_momy(:, 1)
                 Momx(:, 1) = Momx(:, 1) + dt * dx * flux_momx(:, 1)
                 Energy(:, 1) = Energy(:, 1) + dt * dx * flux_energy(:, 1)

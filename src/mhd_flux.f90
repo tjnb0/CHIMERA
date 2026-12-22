@@ -1,5 +1,4 @@
 module mhd_flux
-    use mhd_field_ops
     use mhd_config
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     !---------------------------------------------------------------------------
@@ -27,7 +26,7 @@ contains
     !   flux_F_Y(:,ny) by the outflow ghost state set in reconstruction (step 4).
     !   Only xlo and ylo boundaries need special treatment here.
     !
-    !   For outflow at xlo/ylo: no incoming flux from outside the domain.
+    !   At open low faces the driver applies the missing boundary flux separately.
     !   For periodic at xlo/ylo: incoming flux wraps from the opposite boundary.
     !
     !   Inputs:
@@ -56,7 +55,7 @@ contains
         select case (bc_xlo)
             case (BC_PERIODIC)
                 F(1, :) = F(1, :) - dtdx*flux_F_X(1, :) + dtdx*flux_F_X(nx, :)
-            case default  ! outflow/fixed/inflow: no incoming flux from outside
+            case default  ! Open low face handled separately
                 F(1, :) = F(1, :) - dtdx*flux_F_X(1, :)
         end select
 
@@ -69,39 +68,43 @@ contains
         select case (bc_ylo)
             case (BC_PERIODIC)
                 F(:, 1) = F(:, 1) - dtdx*flux_F_Y(:, 1) + dtdx*flux_F_Y(:, ny)
-            case default  ! outflow/fixed/inflow: no incoming flux from outside
+            case default  ! Open low face handled separately
                 F(:, 1) = F(:, 1) - dtdx*flux_F_Y(:, 1)
         end select
 
     end subroutine update_conserved
 
 
-    subroutine constrained_transport(bx, by, flux_By_X, flux_Bx_Y, dx, dt, nx, ny)
+    subroutine constrained_transport(bx, by, flux_By_X, flux_Bx_Y, dx, dt, nx, ny, &
+                                     bx_lo, by_lo, flux_by_xlo, flux_bx_ylo)
     !
     !   Update face-centred B fields via constrained transport (CT).
     !   Ez at each cell corner (i+1/2, j+1/2) is assembled from the four
-    !   surrounding cell fluxes. The two cshift calls that gathered the
-    !   (i, j+1) and (i+1, j) neighbors are replaced with explicit BC-aware
-    !   array slices: interior cells use direct neighbors; boundary cells use
-    !   either a periodic wrap or zero-gradient copy of the nearest interior flux.
+    !   surrounding face fluxes. At open edges the normal Riemann flux
+    !   comes from the boundary solve and the transverse neighbor is copied.
     !
     !   Inputs:
     !       - flux_By_X : x-dir flux of By (nx, ny)
     !       - flux_Bx_Y : y-dir flux of Bx (nx, ny)
+    !       - flux_by_xlo, flux_bx_ylo : corresponding low-face fluxes
     !       - dx        : cell size
     !       - dt        : time step
     !
     !   InOuts:
     !       - bx : face-centred Bx
     !       - by : face-centred By
+    !       - bx_lo, by_lo : normal fields on the two low faces
     !
         integer, intent(in) :: nx, ny
         real(8), intent(in) :: dx, dt
         real(8), intent(in) :: flux_By_X(nx, ny), flux_Bx_Y(nx, ny)
         real(8), intent(inout) :: bx(nx, ny), by(nx, ny)
 
-        real(8) :: Ez(nx, ny)
-        real(8) :: dbx(nx, ny), dby(nx, ny)
+        real(8), intent(inout) :: bx_lo(ny), by_lo(nx)
+        real(8), intent(in) :: flux_by_xlo(ny), flux_bx_ylo(nx)
+
+        real(8) :: Ez(0:nx, 0:ny), inv_dx
+        integer :: i, j, ip, jp
         real(8) :: flux_By_X_up(nx, ny)    ! flux_By_X shifted up   (j -> j+1)
         real(8) :: flux_Bx_Y_right(nx, ny) ! flux_Bx_Y shifted right (i -> i+1)
 
@@ -126,12 +129,43 @@ contains
         end select
 
         ! --- Ez at cell corners from surrounding face fluxes ---
-        Ez = 0.25d0 * (-flux_By_X - flux_By_X_up + flux_Bx_Y + flux_Bx_Y_right)
+        Ez(1:nx,1:ny) = 0.25d0 * (-flux_By_X - flux_By_X_up + flux_Bx_Y + flux_Bx_Y_right)
 
-        ! --- Discrete curl of -Ez updates bx and by ---
-        call compute_curl_2d(-Ez, dx, nx, ny, dbx, dby)
-        bx = bx + dt * dbx
-        by = by + dt * dby
+        ! Extend the same four-flux average to the missing low corners.
+        ! As at a high open edge, the transverse neighbor uses the edge cell.
+        if (bc_xlo == BC_PERIODIC) then
+            Ez(0,1:ny) = Ez(nx,1:ny)
+        else
+            do j = 1, ny
+                jp = j + 1
+                if (j == ny) jp = merge(1, ny, bc_yhi == BC_PERIODIC)
+                Ez(0,j) = 0.25d0 * (-flux_by_xlo(j) - flux_by_xlo(jp) + 2.0d0*flux_Bx_Y(1,j))
+            end do
+        end if
+        if (bc_ylo == BC_PERIODIC) then
+            Ez(1:nx,0) = Ez(1:nx,ny)
+        else
+            do i = 1, nx
+                ip = i + 1
+                if (i == nx) ip = merge(1, nx, bc_xhi == BC_PERIODIC)
+                Ez(i,0) = 0.25d0 * (-2.0d0*flux_By_X(i,1) + flux_bx_ylo(i) + flux_bx_ylo(ip))
+            end do
+        end if
+        if (bc_xlo == BC_PERIODIC) then
+            Ez(0,0) = Ez(nx,0)
+        else if (bc_ylo == BC_PERIODIC) then
+            Ez(0,0) = Ez(0,ny)
+        else
+            Ez(0,0) = 0.5d0 * (-flux_by_xlo(1) + flux_bx_ylo(1))
+        end if
+
+        ! Backward curl of -Ez. Both faces at a boundary corner must use
+        ! the same EMF so their contributions to div(B) cancel there too.
+        inv_dx = 1.0d0 / dx
+        bx = bx - dt * ((Ez(1:nx,1:ny) - Ez(1:nx,0:ny-1)) * inv_dx)
+        by = by + dt * ((Ez(1:nx,1:ny) - Ez(0:nx-1,1:ny)) * inv_dx)
+        if (bc_xlo /= BC_PERIODIC) bx_lo = bx_lo - dt * ((Ez(0,1:ny) - Ez(0,0:ny-1)) * inv_dx)
+        if (bc_ylo /= BC_PERIODIC) by_lo = by_lo + dt * ((Ez(1:nx,0) - Ez(0:nx-1,0)) * inv_dx)
 
     end subroutine constrained_transport
 

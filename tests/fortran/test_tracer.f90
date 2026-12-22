@@ -23,6 +23,7 @@ program test_tracer
     call test_constant_fraction_preservation(n_pass, n_fail)
     call test_periodic_conservative_advection_resolution(n_pass, n_fail)
     call test_inflow_outflow_transport(n_pass, n_fail)
+    call test_low_face_transport(n_pass, n_fail)
     call test_rk3_stage_updates(n_pass, n_fail)
     call test_clipping_thresholds(n_pass, n_fail)
     call test_exact_dynamic_passivity(n_pass, n_fail)
@@ -376,6 +377,39 @@ contains
         call check("tracer open boundaries: ambient inflow remains tracer free", xhi_mean < 1.0d-6, n_pass, n_fail)
         call check("tracer open boundaries: budget closes", closure_err < 5.0d-11 * max(initial_mass, 1.0d0), n_pass, n_fail)
     end subroutine test_inflow_outflow_transport
+
+
+    subroutine test_low_face_transport(n_pass, n_fail)
+        integer, intent(inout) :: n_pass, n_fail
+        real(8), parameter :: c0 = 0.35d0, duration = 0.05d0
+        real(8) :: speed, expected, ambient_c
+        integer :: direction
+
+        call configure_solver(default_n)
+        do direction = -1, 1, 2
+            call reset_solver_state()
+            BC_xlo = BC_INFLOW; BC_xhi = BC_OUTFLOW
+            BC_ylo = BC_FIXED;  BC_yhi = BC_OUTFLOW
+            tracer_enabled = .true.
+            speed = 0.4d0 * direction
+            ! On reverse flow the donor is the interior, even with tracer-free ghosts.
+            ambient_c = merge(c0, 0.0d0, speed > 0.0d0)
+            call set_uniform_state(1.0d0, 1.0d0, speed, 0.5d0*speed, 0.0d0, 0.0d0)
+            call set_uniform_prescribed_boundary_state(1.0d0, speed, 0.5d0*speed, 1.0d0, 0.0d0, 0.0d0)
+            call set_uniform_prescribed_tracer_fraction(ambient_c)
+            cme_fraction = c0
+            call get_conserved(rho, vx, vy, P, Bx, By, gamma, vol, N, N, Mass, Momx, Momy, Energy)
+            call sync_tracer_conserved_from_fraction()
+            call run_simulation(verbose=.false., t_stop=duration)
+            call sync_cell_cme_fraction_from_conserved()
+
+            expected = c0 * speed * duration * N * dx
+            call check("low-face tracer: constant fraction", maxval(abs(cme_fraction-c0)) < tol, n_pass, n_fail)
+            call check("low-face tracer: xlo signed transport", abs(tracer_boundary_xlo_change-expected) < tol, n_pass, n_fail)
+            call check("low-face tracer: ylo signed transport", abs(tracer_boundary_ylo_change-0.5d0*expected) < tol, n_pass, n_fail)
+            call check("low-face tracer: net transport", abs(tracer_boundary_net_change) < tol, n_pass, n_fail)
+        end do
+    end subroutine test_low_face_transport
 
 
     subroutine test_rk3_stage_updates(n_pass, n_fail)

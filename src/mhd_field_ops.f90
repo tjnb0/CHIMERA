@@ -57,18 +57,20 @@ contains
     end subroutine compute_curl_2d
 
 
-    subroutine compute_divB(bx, by, dx, nx, ny, divB)
+    subroutine compute_divB(bx, by, dx, nx, ny, divB, bx_lo, by_lo)
     !
     !   Compute the discrete backward-difference divergence of B:
     !       divB(i,j) = (bx(i,j) - bx(i-1,j) + by(i,j) - by(i,j-1)) / dx
     !
     !   Boundary cells use BC flags from mhd_config.
-    !   For outflow: zero-gradient ghost -> b_ghost = b_boundary -> diff = 0.
+    !   Open boundaries use the normal faces advanced by constrained transport.
     !   Note: divB is a diagnostic only; it does not feed back into the solver.
     !
         integer, intent(in)  :: nx, ny
         real(8), intent(in)  :: dx, bx(nx, ny), by(nx, ny)
         real(8), intent(out) :: divB(nx, ny)
+        real(8), intent(in), optional :: bx_lo(ny), by_lo(nx)
+        real(8) :: left(ny), bottom(nx)
         real(8) :: inv_dx
 
         inv_dx = 1.0d0 / dx
@@ -77,59 +79,37 @@ contains
         divB(2:nx, 2:ny) = (bx(2:nx,2:ny) - bx(1:nx-1,2:ny) + &
                             by(2:nx,2:ny) - by(2:nx,1:ny-1)) * inv_dx
 
-        ! Left column (i=1), interior rows
-        select case (bc_xlo)
-            case (BC_PERIODIC)
-                divB(1,2:ny) = (bx(1,2:ny) - bx(nx,2:ny) + &
-                                by(1,2:ny) - by(1,1:ny-1)) * inv_dx
-            case default  ! outflow: bx(0,j) = bx(1,j) -> x-contribution = 0
-                divB(1,2:ny) = (by(1,2:ny) - by(1,1:ny-1)) * inv_dx
-        end select
-
-        ! Bottom row (j=1), interior columns
-        select case (bc_ylo)
-            case (BC_PERIODIC)
-                divB(2:nx,1) = (bx(2:nx,1) - bx(1:nx-1,1) + &
-                                by(2:nx,1) - by(2:nx,ny)) * inv_dx
-            case default  ! outflow: by(i,0) = by(i,1) -> y-contribution = 0
-                divB(2:nx,1) = (bx(2:nx,1) - bx(1:nx-1,1)) * inv_dx
-        end select
-
-        ! Corner (i=1, j=1)
-        select case (bc_xlo)
-            case (BC_PERIODIC)
-                ! x-contribution wraps
-                select case (bc_ylo)
-                    case (BC_PERIODIC)
-                        divB(1,1) = (bx(1,1)-bx(nx,1) + by(1,1)-by(1,ny)) * inv_dx
-                    case default
-                        divB(1,1) = (bx(1,1)-bx(nx,1)) * inv_dx
-                end select
-            case default
-                select case (bc_ylo)
-                    case (BC_PERIODIC)
-                        divB(1,1) = (by(1,1)-by(1,ny)) * inv_dx
-                    case default
-                        divB(1,1) = 0.0d0
-                end select
-        end select
+        left = bx(nx,:)
+        bottom = by(:,ny)
+        if (bc_xlo /= BC_PERIODIC) then
+            if (.not. present(bx_lo)) error stop "compute_divB: missing xlo normal field"
+            left = bx_lo
+        end if
+        if (bc_ylo /= BC_PERIODIC) then
+            if (.not. present(by_lo)) error stop "compute_divB: missing ylo normal field"
+            bottom = by_lo
+        end if
+        divB(1,2:ny) = (bx(1,2:ny) - left(2:ny) + by(1,2:ny) - by(1,1:ny-1)) * inv_dx
+        divB(2:nx,1) = (bx(2:nx,1) - bx(1:nx-1,1) + by(2:nx,1) - bottom(2:nx)) * inv_dx
+        divB(1,1) = (bx(1,1) - left(1) + by(1,1) - bottom(1)) * inv_dx
 
     end subroutine compute_divB
 
 
-    subroutine average_face_to_cell_B(b_x, b_y, nx, ny, Bx, By)
+    subroutine average_face_to_cell_B(b_x, b_y, nx, ny, Bx, By, bx_lo, by_lo)
     !
     !   Average face-centred B fields to cell centres.
     !   For cell i: Bx(i) = 0.5*(b_x(i) + b_x(i-1))
     !   For cell j: By(j) = 0.5*(b_y(j) + b_y(j-1))
     !
     !   Boundary cells use BC flags from mhd_config.
-    !   For outflow: zero-gradient ghost -> b_ghost = b_boundary,
-    !   so Bx(1) = b_x(1) and By(:,1) = b_y(:,1).
+    !   For open edges the driver supplies the independently evolved low
+    !   normal faces. Without them use the uniform initial field.
     !
         integer, intent(in)  :: nx, ny
         real(8), intent(in)  :: b_x(nx, ny), b_y(nx, ny)
         real(8), intent(out) :: Bx(nx, ny),  By(nx, ny)
+        real(8), intent(in), optional :: bx_lo(ny), by_lo(nx)
 
         ! Interior x-averages
         Bx(2:nx, :) = 0.5d0 * (b_x(2:nx,:) + b_x(1:nx-1,:))
@@ -138,8 +118,9 @@ contains
         select case (bc_xlo)
             case (BC_PERIODIC)
                 Bx(1,:) = 0.5d0 * (b_x(1,:) + b_x(nx,:))
-            case default  ! outflow: ghost = cell -> average collapses to cell value
+            case default
                 Bx(1,:) = b_x(1,:)
+                if (present(bx_lo)) Bx(1,:) = 0.5d0 * (b_x(1,:) + bx_lo)
         end select
 
         ! Interior y-averages
@@ -151,6 +132,7 @@ contains
                 By(:,1) = 0.5d0 * (b_y(:,1) + b_y(:,ny))
             case default
                 By(:,1) = b_y(:,1)
+                if (present(by_lo)) By(:,1) = 0.5d0 * (b_y(:,1) + by_lo)
         end select
 
     end subroutine average_face_to_cell_B

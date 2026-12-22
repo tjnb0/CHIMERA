@@ -23,6 +23,7 @@ def compact_dataset_summary(dataset_summary: dict) -> dict:
         "derived_parameter_names": dataset_summary.get("derived_parameter_names", []),
         "time_grid_size": len(dataset_summary.get("time_grid", [])),
         "dataset": {
+            "solver_sha256": dataset.get("solver_sha256"),
             "n_cases": dataset.get("n_cases", 0),
             "path": dataset.get("path", ""),
             "quality_filtered": dataset.get("quality_filtered", True),
