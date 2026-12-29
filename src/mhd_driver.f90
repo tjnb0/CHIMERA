@@ -9,22 +9,86 @@ module mhd_driver
     use mhd_tracer
     use mhd_probes
     use mhd_hybrid
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
     implicit none
     private
-    public run_simulation
+    public run_simulation, pressure_guard
+
+    ! Passing this report opts a periodic global solve into whole-step recovery.
+    ! On failure t and the conserved state describe the last accepted step.
+    type pressure_guard
+        logical :: failed = .false.
+        integer :: attempts = 0, rejected = 0, recoveries = 0
+        integer :: first_order_steps = 0, shortened_steps = 0
+        integer :: stage_evaluations = 0, state_checks = 0
+        character(16) :: last_phase = '', last_reason = ''
+        real(8) :: last_pressure = 0.d0
+    end type
 
 contains
 
-    subroutine run_simulation(verbose, t_stop, choose, stats)
+    logical function valid_state(guard, phase)
+        type(pressure_guard), intent(inout), optional :: guard
+        character(*), intent(in) :: phase
+        real(8) :: density, magnetic, kinetic, thermal, total, minimum, u, v
+        integer :: ix, iy
+        character(16) :: reason
+
+        valid_state = .true.
+        if (.not. present(guard)) return
+        guard%state_checks = guard%state_checks + 1
+        ! Check only synchronized fluid and CT states. Both pressure formulas
+        ! must be admissible before get_primitive can apply either floor.
+        call average_face_to_cell_B(b_x, b_y, N, N, Bx, By)
+        minimum = huge(1.d0)
+        reason = ''
+        rows: do iy = 1, N
+            do ix = 1, N
+                density = Mass(ix,iy)/vol
+                if (.not. ieee_is_finite(density) .or. density <= rho_floor) then
+                    reason = 'density'
+                    exit rows
+                end if
+                magnetic = 0.5d0*(Bx(ix,iy)**2 + By(ix,iy)**2)
+                thermal = (gamma-1.d0)*((Energy(ix,iy) - &
+                    0.5d0*(Momx(ix,iy)**2 + Momy(ix,iy)**2)/Mass(ix,iy))/vol - magnetic)
+                u = Momx(ix,iy)/(density*vol)
+                v = Momy(ix,iy)/(density*vol)
+                kinetic = 0.5d0*density*(u*u + v*v)
+                total = (Energy(ix,iy)/vol - kinetic - magnetic)*(gamma-1.d0) + magnetic
+                if (.not. ieee_is_finite(thermal) .or. .not. ieee_is_finite(total)) then
+                    reason = 'nonfinite'
+                else if (sqrt(Momx(ix,iy)**2 + Momy(ix,iy)**2)/Mass(ix,iy) > 50.d0) then
+                    reason = 'speed'
+                else if (thermal > P_floor .and. (total-magnetic < P_floor .or. &
+                         total < magnetic + e_floor_frac*(kinetic+magnetic) .or. &
+                         thermal < e_floor_frac*(kinetic+magnetic))) then
+                    reason = 'relative_floor'
+                end if
+                if (reason /= '') exit rows
+                minimum = min(minimum, thermal)
+            end do
+        end do rows
+        if (reason == '' .and. minimum <= P_floor) reason = 'pressure'
+        valid_state = reason == ''
+        if (.not. valid_state) then
+            guard%last_phase = phase
+            guard%last_reason = reason
+            guard%last_pressure = merge(minimum, 0.d0, reason == 'pressure')
+        end if
+    end function valid_state
+
+    subroutine run_simulation(verbose, t_stop, choose, stats, guard)
         logical, intent(in), optional :: verbose
         real(8), intent(in), optional :: t_stop
 
         procedure(choose_step), optional :: choose
         type(hybrid_stats), intent(out), optional :: stats
+        type(pressure_guard), intent(out), optional :: guard
         type(hybrid_plan) :: plan
         type(hybrid_stats) :: report
-        logical :: do_verbose, replaced
+        logical :: do_verbose, replaced, first_order, accepted
         real(8) :: t_goal
         real(8) :: bx_lo(N), by_lo(N), bx_lo_0(N), by_lo_0(N)
         integer :: actual_pct
@@ -53,6 +117,24 @@ contains
         t              = 0.0d0
         outputCount    = 1
         timeStampCount = 1
+        first_order = .false.
+
+        if (present(guard)) then
+            if (present(stats)) stats = report
+            if (problem_type /= 1 .or. any([bc_xlo,bc_xhi,bc_ylo,bc_yhi] /= BC_PERIODIC) .or. &
+                prescribed_bc_state_is_set .or. tracer_enabled .or. probes_enabled .or. &
+                gamma /= 5.d0/3.d0 .or. .not. useSlopeLimiting .or. slope_limiter /= LIMITER_MC .or. &
+                .not. fallback_2_MOOD .or. courant_fac /= 0.3d0) then
+                guard%failed = .true.
+                guard%last_phase = 'input'
+                guard%last_reason = 'unsupported'
+                return
+            end if
+            if (.not. valid_state(guard, 'input')) then
+                guard%failed = .true.
+                return
+            end if
+        end if
 
         if (probes_enabled) then
             call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
@@ -83,9 +165,21 @@ contains
                 if (report%steps == 0) call compute_divB(b_x, b_y, dx, N, N, divB, bx_lo, by_lo)
                 call choose(report%steps + 1, plan)
                 if (plan%cancel) exit
+                if (present(guard) .and. (allocated(plan%weights) .or. allocated(plan%proposal) .or. &
+                                           associated(plan%provider))) then
+                    guard%failed = .true.
+                    guard%last_phase = 'selection'
+                    guard%last_reason = 'unsupported'
+                    exit
+                end if
                 call prepare_step(plan, report, replaced)
             end if
-            if (.not. replaced) call rk_step()
+            if (present(guard)) then
+                call guarded_step()
+                if (guard%failed) exit
+            else if (.not. replaced) then
+                call rk_step()
+            end if
             report%steps = report%steps + 1
 
             t = t + dt
@@ -129,32 +223,88 @@ contains
         deallocate(Mass_0, Momx_0, Momy_0, Energy_0, bx_0, by_0, Q_cme_0)
         if (present(stats)) stats = report
     contains
+        subroutine guarded_step()
+            integer :: requested, level
+            real(8) :: proposed
+            requested = plan%base
+            proposed = dt
+            accepted = .false.
+            ! Requested solver, HLLE, piecewise-constant HLLE, then up to four
+            ! halvings of the latter. Never repeat the identical HLLE trial.
+            do level = 1, 7
+                if (level == 2 .and. requested == RIEMANN_HLLE) cycle
+                if (level > 3) dt = 0.5d0*dt
+                if (.not. (dt >= 1.d-12)) exit
+                if (level > 1) plan%base = RIEMANN_HLLE
+                first_order = level >= 3
+                guard%attempts = guard%attempts + 1
+                call rk_step()
+                if (accepted) then
+                    if (level > 1) guard%recoveries = guard%recoveries + 1
+                    if (first_order) guard%first_order_steps = guard%first_order_steps + 1
+                    if (dt < proposed) guard%shortened_steps = guard%shortened_steps + 1
+                    exit
+                end if
+                guard%rejected = guard%rejected + 1
+                Mass = Mass_0; Momx = Momx_0; Momy = Momy_0; Energy = Energy_0
+                b_x = bx_0; b_y = by_0; bx_lo = bx_lo_0; by_lo = by_lo_0
+                call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
+                call get_primitive(Mass, Momx, Momy, Energy, Bx, By, gamma, vol, N, N, rho, vx, vy, P)
+                inv_rho = 1.d0/rho
+            end do
+            plan%base = requested
+            first_order = .false.
+            guard%failed = .not. accepted
+            if (guard%failed) dt = proposed
+        end subroutine guarded_step
+
+        logical function build_fluxes(stage)
+            integer, intent(in) :: stage
+            logical :: floor_hit
+            build_fluxes = .true.
+            if (present(guard)) then
+                guard%stage_evaluations = guard%stage_evaluations + 1
+                call compute_stage_fluxes(plan, stage, first_order, floor_hit)
+                if (floor_hit) then
+                    guard%last_reason = 'face_floor'
+                    write(guard%last_phase, '(A,I1)') 'faces', stage
+                    guard%last_pressure = 0.d0
+                    build_fluxes = .false.
+                end if
+            else
+                call compute_stage_fluxes(plan, stage, first_order)
+            end if
+        end function build_fluxes
+
         subroutine rk_step()
+            accepted = .false.
             Mass_0   = Mass;   Momx_0 = Momx; Momy_0 = Momy
             Energy_0 = Energy; bx_0   = b_x;  by_0   = b_y
             bx_lo_0 = bx_lo; by_lo_0 = by_lo
             if (tracer_enabled) Q_cme_0 = Q_cme
 
-            call compute_stage_fluxes(plan, 1)
+            if (.not. build_fluxes(1)) return
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
-            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
             call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage1, tracer_xhi_stage1, tracer_ylo_stage1, tracer_yhi_stage1)
+            if (.not. valid_state(guard, 'euler1')) return
 
             call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                                gamma, vol, N, N, rho, vx, vy, P)
             inv_rho = 1.0d0 / rho
 
-            call compute_stage_fluxes(plan, 2)
+            if (.not. build_fluxes(2)) return
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
-            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
             call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage2, tracer_xhi_stage2, tracer_ylo_stage2, tracer_yhi_stage2)
+            if (.not. valid_state(guard, 'euler2')) return
 
             Mass   = 0.75d0*Mass_0   + 0.25d0*Mass
             Momx   = 0.75d0*Momx_0   + 0.25d0*Momx
@@ -165,20 +315,25 @@ contains
             bx_lo  = 0.75d0*bx_lo_0  + 0.25d0*bx_lo
             by_lo  = 0.75d0*by_lo_0  + 0.25d0*by_lo
             if (tracer_enabled) call blend_tracer_state(Q_cme_0, 0.75d0, 0.25d0)
-            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            if (present(guard)) then
+                if (.not. valid_state(guard, 'blend2')) return
+            else
+                call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            end if
 
             call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
             call get_primitive(Mass, Momx, Momy, Energy, Bx, By, &
                                gamma, vol, N, N, rho, vx, vy, P)
             inv_rho = 1.0d0 / rho
 
-            call compute_stage_fluxes(plan, 3)
+            if (.not. build_fluxes(3)) return
             call update_conserved(Mass,   flux_Mass_X,   flux_Mass_Y,   dx, dt, N, N)
             call update_conserved(Momx,   flux_Momx_X,   flux_Momx_Y,   dx, dt, N, N)
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
-            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
             call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage3, tracer_xhi_stage3, tracer_ylo_stage3, tracer_yhi_stage3)
+            if (.not. valid_state(guard, 'euler3')) return
 
             Mass   = (1.0d0/3.0d0)*Mass_0   + (2.0d0/3.0d0)*Mass
             Momx   = (1.0d0/3.0d0)*Momx_0   + (2.0d0/3.0d0)*Momx
@@ -195,7 +350,12 @@ contains
                                                        (tracer_ylo_stage1 + tracer_ylo_stage2 + 4.0d0*tracer_ylo_stage3) / 6.0d0, &
                                                        (tracer_yhi_stage1 + tracer_yhi_stage2 + 4.0d0*tracer_yhi_stage3) / 6.0d0)
             end if
-            call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            if (present(guard)) then
+                if (.not. valid_state(guard, 'blend3')) return
+            else
+                call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
+            end if
+            accepted = .true.
         end subroutine rk_step
     end subroutine run_simulation
 
@@ -321,9 +481,13 @@ contains
     end subroutine apply_xlo_ylo_boundary_corrections
 
 
-    subroutine compute_stage_fluxes(plan, stage)
+    subroutine compute_stage_fluxes(plan, stage, first_order, floor_hit)
         type(hybrid_plan), intent(in) :: plan
         integer, intent(in) :: stage
+        logical, intent(in) :: first_order
+        logical, intent(out), optional :: floor_hit
+
+        if (present(floor_hit)) floor_hit = .false.
         if (prescribed_bc_state_is_set) then
             call fill_ghost_cells(rho, rho_pad, f_ambient=rho_ambient)
             call fill_ghost_cells(vx,  vx_pad,  f_ambient=vx_ambient)
@@ -340,20 +504,29 @@ contains
             call fill_ghost_cells(By,  By_pad)
         end if
 
-        call compute_gradients(rho_pad, dx, N, N, rho_dx, rho_dy)
-        call compute_gradients(vx_pad,  dx, N, N, vx_dx,  vx_dy)
-        call compute_gradients(vy_pad,  dx, N, N, vy_dx,  vy_dy)
-        call compute_gradients(P_pad,   dx, N, N, P_dx,   P_dy)
-        call compute_gradients(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
-        call compute_gradients(By_pad,  dx, N, N, By_dx,  By_dy)
+        if (first_order) then
+            rho_dx = 0.d0; rho_dy = 0.d0
+            vx_dx  = 0.d0; vx_dy  = 0.d0
+            vy_dx  = 0.d0; vy_dy  = 0.d0
+            P_dx   = 0.d0; P_dy   = 0.d0
+            Bx_dx  = 0.d0; Bx_dy  = 0.d0
+            By_dx  = 0.d0; By_dy  = 0.d0
+        else
+            call compute_gradients(rho_pad, dx, N, N, rho_dx, rho_dy)
+            call compute_gradients(vx_pad,  dx, N, N, vx_dx,  vx_dy)
+            call compute_gradients(vy_pad,  dx, N, N, vy_dx,  vy_dy)
+            call compute_gradients(P_pad,   dx, N, N, P_dx,   P_dy)
+            call compute_gradients(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
+            call compute_gradients(By_pad,  dx, N, N, By_dx,  By_dy)
 
-        if (useSlopeLimiting) then
-            call apply_slope_limiter(rho_pad, dx, N, N, rho_dx, rho_dy)
-            call apply_slope_limiter(vx_pad,  dx, N, N, vx_dx,  vx_dy)
-            call apply_slope_limiter(vy_pad,  dx, N, N, vy_dx,  vy_dy)
-            call apply_slope_limiter(P_pad,   dx, N, N, P_dx,   P_dy)
-            call apply_slope_limiter(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
-            call apply_slope_limiter(By_pad,  dx, N, N, By_dx,  By_dy)
+            if (useSlopeLimiting) then
+                call apply_slope_limiter(rho_pad, dx, N, N, rho_dx, rho_dy)
+                call apply_slope_limiter(vx_pad,  dx, N, N, vx_dx,  vx_dy)
+                call apply_slope_limiter(vy_pad,  dx, N, N, vy_dx,  vy_dy)
+                call apply_slope_limiter(P_pad,   dx, N, N, P_dx,   P_dy)
+                call apply_slope_limiter(Bx_pad,  dx, N, N, Bx_dx,  Bx_dy)
+                call apply_slope_limiter(By_pad,  dx, N, N, By_dx,  By_dy)
+            end if
         end if
 
         if (prescribed_bc_state_is_set) then
@@ -364,14 +537,17 @@ contains
             call reconstruction(Bx,  Bx_dx,  Bx_dy,  dx, N, N, Bx_XL,  Bx_XR,  Bx_YL,  Bx_YR,  .false., Bx_ambient)
             call reconstruction(By,  By_dx,  By_dy,  dx, N, N, By_XL,  By_XR,  By_YL,  By_YR,  .false., By_ambient)
         else
-            call reconstruction(rho, rho_dx, rho_dy, dx, N, N, rho_XL, rho_XR, rho_YL, rho_YR, .true.)
+            call reconstruction(rho, rho_dx, rho_dy, dx, N, N, rho_XL, rho_XR, rho_YL, rho_YR, .true., floor_hit=floor_hit)
             call reconstruction(vx,  vx_dx,  vx_dy,  dx, N, N, vx_XL,  vx_XR,  vx_YL,  vx_YR,  .false.)
             call reconstruction(vy,  vy_dx,  vy_dy,  dx, N, N, vy_XL,  vy_XR,  vy_YL,  vy_YR,  .false.)
-            call reconstruction(P,   P_dx,   P_dy,   dx, N, N, P_XL,   P_XR,   P_YL,   P_YR,   .true.)
+            call reconstruction(P,   P_dx,   P_dy,   dx, N, N, P_XL,   P_XR,   P_YL,   P_YR,   .true., floor_hit=floor_hit)
             call reconstruction(Bx,  Bx_dx,  Bx_dy,  dx, N, N, Bx_XL,  Bx_XR,  Bx_YL,  Bx_YR,  .false.)
             call reconstruction(By,  By_dx,  By_dy,  dx, N, N, By_XL,  By_XR,  By_YL,  By_YR,  .false.)
         end if
 
+        if (present(floor_hit)) then
+            if (floor_hit) return
+        end if
         call thermal_pressure_check(N, N,   &
             P_XL,  P_XR,  P_YL,  P_YR,      &
             Bx_XL, Bx_XR, Bx_YL, Bx_YR,     &

@@ -128,7 +128,7 @@ contains
 
 
     subroutine reconstruction(f, f_dx, f_dy, dx, nx, ny, f_XL, f_XR, f_YL, f_YR, &
-                                   rho_or_p, f_ambient)
+                                   rho_or_p, f_ambient, floor_hit)
     !
     !   MUSCL/MOOD spatial extrapolation to cell faces.
     !   cshift calls replaced with explicit BC-aware boundary handling
@@ -153,6 +153,7 @@ contains
         real(8), intent(out) :: f_YL(nx, ny), f_YR(nx, ny)
         logical, intent(in)  :: rho_or_p
         real(8), intent(in), optional :: f_ambient(nx, ny)
+        logical, intent(inout), optional :: floor_hit
 
         real(8) :: temp_x(nx, ny), temp_y(nx, ny)
         real(8) :: localmin, localmax, eps
@@ -235,8 +236,14 @@ contains
         ! Floor for density and pressure
         eps = 1.0d-8
         if (rho_or_p) then
-            f_XL = max(f_XL, eps);  f_XR = max(f_XR, eps)
-            f_YL = max(f_YL, eps);  f_YR = max(f_YR, eps)
+            if (present(floor_hit)) then
+                ! The guarded caller rejects the entire trial before the Riemann solve.
+                if (.not. (all(f_XL >= eps) .and. all(f_XR >= eps) .and. &
+                           all(f_YL >= eps) .and. all(f_YR >= eps))) floor_hit = .true.
+            else
+                f_XL = max(f_XL, eps);  f_XR = max(f_XR, eps)
+                f_YL = max(f_YL, eps);  f_YR = max(f_YR, eps)
+            end if
         end if
 
         ! Re-apply prescribed exterior states after MOOD/flooring so the

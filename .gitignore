@@ -14,6 +14,7 @@ a.out
 /tests/fortran/test_field_ops
 /tests/fortran/test_tracer
 /tests/fortran/test_hybrid
+/tests/fortran/test_pressure_guard
 
 # Output data
 *.h5

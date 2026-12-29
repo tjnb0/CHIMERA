@@ -26,7 +26,8 @@ from pathlib import Path
 REPO_ROOT  = Path(__file__).resolve().parent.parent
 TESTS_DIR  = REPO_ROOT / "tests"
 FORT_DIR   = TESTS_DIR / "fortran"
-FORT_TESTS = ["test_change_states", "test_field_ops", "test_bcs", "test_tracer", "test_hybrid"]
+FORT_TESTS = ["test_change_states", "test_field_ops", "test_bcs", "test_tracer", "test_hybrid",
+              "test_pressure_guard"]
 
 PYTEST_DIRS = {
     "structural": TESTS_DIR / "structural",

@@ -96,6 +96,36 @@ by an ideal equation of state with adiabatic index gamma.
 
 ---
 
+## Optional periodic pressure guard
+
+For a global native solve in Fortran, pass a `pressure_guard` report to
+`run_simulation` after initializing problem 1. The ordinary CLI and callers
+that omit this argument keep the existing solver behavior.
+
+```fortran
+use mhd_driver, only: run_simulation, pressure_guard
+type(pressure_guard) :: recovery
+! Initialize problem 1 and its conserved state before advancing.
+call run_simulation(verbose=.false., t_stop=0.01d0, guard=recovery)
+if (recovery%failed) error stop 'periodic step failed'
+```
+
+An optional `choose` callback can select one native solver per step. The
+guard checks raw thermal pressure on synchronized cell and magnetic
+states before each RK blend and after each blend. It also checks the
+input, density, speed and scalar reconstruction floors. A rejected trial
+restores all six fields and retries the entire step with HLLE, then
+piecewise-constant HLLE, then up to four halvings. Time and output
+advance only on acceptance. Check `failed` and the achieved time `t`.
+`last_phase` and `last_reason` describe the most recent rejection even
+when recovery succeeds. For a pressure rejection, `last_pressure` gives
+the rejected minimum.
+
+This experimental mode requires the periodic problem 1 setup with
+γ = 5/3, MC, MOOD and CFL 0.30. Open boundaries, tracers, probes, face
+mixing and complete-state proposals are unsupported. The guard can
+exhaust its retries. See the [rollback tests](tests/fortran/test_pressure_guard.f90).
+
 ## Test Problems
 
 CHIMERA has six built-in initial conditions selected via command-line:

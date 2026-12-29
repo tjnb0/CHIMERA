@@ -46,7 +46,8 @@ TEST_EXES = \
 	$(TESTDIR)/test_field_ops     \
 	$(TESTDIR)/test_bcs           \
 	$(TESTDIR)/test_tracer        \
-	$(TESTDIR)/test_hybrid
+	$(TESTDIR)/test_hybrid        \
+	$(TESTDIR)/test_pressure_guard
 
 # -- Targets -----------------------------------------------------------------
 
@@ -131,7 +132,7 @@ $(TESTDIR)/test_field_ops: $(TESTDIR)/test_field_ops.f90 \
 
 # Driver tests share all runtime objects except the CLI and HDF5 writer.
 DRIVER_OBJS = $(filter-out $(OBJDIR)/main.o $(OBJDIR)/mhd_write_h5.o,$(OBJS))
-$(TESTDIR)/test_bcs $(TESTDIR)/test_tracer $(TESTDIR)/test_hybrid: $(TESTDIR)/%: $(TESTDIR)/%.f90 $(DRIVER_OBJS) | $(TESTDIR)/
+$(TESTDIR)/test_bcs $(TESTDIR)/test_tracer $(TESTDIR)/test_hybrid $(TESTDIR)/test_pressure_guard: $(TESTDIR)/%: $(TESTDIR)/%.f90 $(DRIVER_OBJS) | $(TESTDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $^
 
 $(TESTDIR)/:
