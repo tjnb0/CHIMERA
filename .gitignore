@@ -13,6 +13,7 @@ a.out
 /tests/fortran/test_change_states
 /tests/fortran/test_field_ops
 /tests/fortran/test_tracer
+/tests/fortran/test_hybrid
 
 # Output data
 *.h5

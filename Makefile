@@ -35,6 +35,7 @@ OBJS = \
 	$(OBJDIR)/mhd_init.o          \
 	$(OBJDIR)/mhd_tracer.o        \
 	$(OBJDIR)/mhd_probes.o        \
+	$(OBJDIR)/mhd_hybrid.o        \
 	$(OBJDIR)/mhd_driver.o        \
 	$(OBJDIR)/main.o
 
@@ -44,7 +45,8 @@ TEST_EXES = \
 	$(TESTDIR)/test_change_states \
 	$(TESTDIR)/test_field_ops     \
 	$(TESTDIR)/test_bcs           \
-	$(TESTDIR)/test_tracer
+	$(TESTDIR)/test_tracer        \
+	$(TESTDIR)/test_hybrid
 
 # -- Targets -----------------------------------------------------------------
 
@@ -96,7 +98,10 @@ $(OBJDIR)/mhd_probes.o: $(SRCDIR)/mhd_probes.f90 $(OBJDIR)/mhd_config.o $(OBJDIR
                   $(OBJDIR)/mhd_tracer.o | $(OBJDIR)/ $(MODDIR)/
 	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
 
-$(OBJDIR)/mhd_driver.o: $(SRCDIR)/mhd_driver.f90 $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
+$(OBJDIR)/mhd_hybrid.o: $(SRCDIR)/mhd_hybrid.f90 $(OBJDIR)/mhd_tracer.o | $(OBJDIR)/ $(MODDIR)/
+	$(FC) $(FFLAGS) -J$(MODDIR) -c $< -o $@
+
+$(OBJDIR)/mhd_driver.o: $(SRCDIR)/mhd_driver.f90 $(OBJDIR)/mhd_hybrid.o $(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_init.o \
                   $(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
                   $(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o \
                   $(OBJDIR)/mhd_probes.o \
@@ -124,23 +129,10 @@ $(TESTDIR)/test_field_ops: $(TESTDIR)/test_field_ops.f90 \
 		$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_field_ops.o \
 		$(OBJDIR)/mhd_derivatives.o
 
-$(TESTDIR)/test_bcs: $(TESTDIR)/test_bcs.f90 \
-				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
-				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
-		$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $< \
-				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
-				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o
-
-$(TESTDIR)/test_tracer: $(TESTDIR)/test_tracer.f90 \
-				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
-				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o | $(TESTDIR)/
-		$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $< \
-				$(OBJDIR)/mhd_config.o $(OBJDIR)/mhd_bc.o $(OBJDIR)/mhd_init.o \
-				$(OBJDIR)/mhd_field_ops.o $(OBJDIR)/mhd_change_states.o \
-				$(OBJDIR)/mhd_derivatives.o $(OBJDIR)/mhd_flux.o $(OBJDIR)/mhd_tracer.o $(OBJDIR)/mhd_probes.o $(OBJDIR)/mhd_driver.o
+# Driver tests share all runtime objects except the CLI and HDF5 writer.
+DRIVER_OBJS = $(filter-out $(OBJDIR)/main.o $(OBJDIR)/mhd_write_h5.o,$(OBJS))
+$(TESTDIR)/test_bcs $(TESTDIR)/test_tracer $(TESTDIR)/test_hybrid: $(TESTDIR)/%: $(TESTDIR)/%.f90 $(DRIVER_OBJS) | $(TESTDIR)/
+	$(FC) $(FFLAGS) -J$(MODDIR) -o $@ $^
 
 $(TESTDIR)/:
 	@mkdir -p $@
