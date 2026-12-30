@@ -75,8 +75,20 @@ contains
     end subroutine update_conserved
 
 
+    pure real(8) function upwind_delta(mass_flux, lo, hi)
+        real(8), intent(in) :: mass_flux, lo, hi
+        if (mass_flux > 0.d0) then
+            upwind_delta = lo
+        else if (mass_flux < 0.d0) then
+            upwind_delta = hi
+        else
+            upwind_delta = 0.5d0 * (lo + hi)
+        end if
+    end function upwind_delta
+
     subroutine constrained_transport(bx, by, flux_By_X, flux_Bx_Y, dx, dt, nx, ny, &
-                                     bx_lo, by_lo, flux_by_xlo, flux_bx_ylo)
+                                     bx_lo, by_lo, flux_by_xlo, flux_bx_ylo, &
+                                     mass_x, mass_y, cell_emf)
     !
     !   Update face-centred B fields via constrained transport (CT).
     !   Ez at each cell corner (i+1/2, j+1/2) is assembled from the four
@@ -103,6 +115,8 @@ contains
         real(8), intent(inout) :: bx_lo(ny), by_lo(nx)
         real(8), intent(in) :: flux_by_xlo(ny), flux_bx_ylo(nx)
 
+        ! Supply all three stage inputs for periodic contact-upwind CT.
+        real(8), intent(in), optional :: mass_x(nx,ny), mass_y(nx,ny), cell_emf(nx,ny)
         real(8) :: Ez(0:nx, 0:ny), inv_dx
         integer :: i, j, ip, jp
         real(8) :: flux_By_X_up(nx, ny)    ! flux_By_X shifted up   (j -> j+1)
@@ -131,7 +145,38 @@ contains
         ! --- Ez at cell corners from surrounding face fluxes ---
         Ez(1:nx,1:ny) = 0.25d0 * (-flux_By_X - flux_By_X_up + flux_Bx_Y + flux_Bx_Y_right)
 
-        ! Extend the same four-flux average to the missing low corners.
+        ! A four-face average alone dilutes the 1D Riemann induction flux.
+        ! Restore it with contact-upwind transverse EMF differences before
+        ! copying periodic seams (Gardiner & Stone 2005, eqs. 42, 46, 51).
+        if (present(cell_emf) .or. present(mass_x) .or. present(mass_y)) then
+            if (.not. (present(cell_emf) .and. present(mass_x) .and. present(mass_y))) &
+                error stop 'Upwind CT requires both mass fluxes and the cell EMF'
+            if (any([bc_xlo,bc_xhi,bc_ylo,bc_yhi] /= BC_PERIODIC)) error stop 'Upwind CT requires periodic faces'
+            block
+                real(8) :: south, north, west, east, sw, se, nw, ne
+                do j = 1, ny
+                    jp = merge(1, j+1, j == ny)
+                    do i = 1, nx
+                        ip = merge(1, i+1, i == nx)
+                        south = -flux_By_X(i,j)
+                        north = -flux_By_X(i,jp)
+                        west = flux_Bx_Y(i,j)
+                        east = flux_Bx_Y(ip,j)
+                        sw = cell_emf(i,j)
+                        se = cell_emf(ip,j)
+                        nw = cell_emf(i,jp)
+                        ne = cell_emf(ip,jp)
+                        Ez(i,j) = Ez(i,j) + 0.25d0 * ( &
+                            upwind_delta(mass_x(i,j),  west-sw, east-se) + &
+                            upwind_delta(mass_x(i,jp), west-nw, east-ne) + &
+                            upwind_delta(mass_y(i,j),  south-sw, north-nw) + &
+                            upwind_delta(mass_y(ip,j), south-se, north-ne))
+                    end do
+                end do
+            end block
+        end if
+
+        ! Extend the corner field to the missing low corners.
         ! As at a high open edge, the transverse neighbor uses the edge cell.
         if (bc_xlo == BC_PERIODIC) then
             Ez(0,1:ny) = Ez(nx,1:ny)

@@ -4,6 +4,7 @@ program test_pressure_guard
     use mhd_tracer
     use mhd_hybrid, only: hybrid_plan, hybrid_stats
     use mhd_driver, only: run_simulation, pressure_guard
+    use mhd_flux, only: constrained_transport
     use, intrinsic :: ieee_arithmetic, only: ieee_quiet_nan
     implicit none
     type(pressure_guard) :: guard
@@ -16,7 +17,7 @@ program test_pressure_guard
     passed = 0
     N = 64
     problem_type = 1
-    Nsnap_max = 4
+    Nsnap_max = ceiling((1.d0/12.d0)/tOut) + 2
     call initialize_variables()
     call initialize_tracer_storage()
     call initialize_grid()
@@ -82,6 +83,9 @@ program test_pressure_guard
     call advance(vortex, RIEMANN_HLLD, delta, .true.)
     call check('unsupported proposal cannot replace state', guard%failed .and. guard%last_phase == 'selection' &
         .and. guard%attempts == 0 .and. all(state() == vortex))
+    propose = .false.
+    call check_field_loop()
+    call check_induction_flux()
     print '(A,I0,A)', 'pressure guard: ', passed, ' passed, 0 failed'
 
 contains
@@ -120,6 +124,68 @@ contains
         call advance(vortex, RIEMANN_HLLD, 0.0001d0, .true.)
         call check('smooth HLLD vortex matches ordinary step', all(state() == control) .and. .not. guard%failed &
             .and. guard%attempts == 1 .and. guard%rejected == 0 .and. guard%state_checks == 6)
+    end subroutine
+
+    subroutine check_field_loop()
+        real(8) :: initial_x(N,N), initial_y(N,N), initial, previous, magnetic, return_error
+        integer :: k
+
+        ! Sample the vector potential on corners for the periodic weak loop.
+        problem_type = 3
+        X = spread(xlin_node(2:), dim=2, ncopies=N)
+        Y = spread(xlin_node(2:), dim=1, ncopies=N)
+        call initialize_problem()
+        X = spread(xlin, dim=2, ncopies=N)
+        Y = spread(xlin, dim=1, ncopies=N)
+        call get_conserved(rho,vx,vy,P,Bx,By,gamma,vol,N,N,Mass,Momx,Momy,Energy)
+        initial_x = Bx; initial_y = By
+        initial = sum(Bx**2 + By**2)
+        previous = initial
+        incoming = state()
+        bc_yhi = BC_OUTFLOW
+        call reject_input('unsupported')
+        bc_yhi = BC_PERIODIC
+
+        ! Check the native grid. Averaging before squaring can hide late growth.
+        do k = 1, 12
+            call advance(incoming, RIEMANN_HLLD, 1.d0/12.d0, .true.)
+            if (guard%failed .or. guard%rejected /= 0 .or. abs(t-1.d0/12.d0) > 1.d-12) &
+                error stop 'guarded field-loop transit incomplete or retried'
+            magnetic = sum(Bx**2 + By**2)
+            if (magnetic > previous*(1.d0+1.d-12)) error stop 'field-loop magnetic energy grew'
+            if (maxval(abs(divB)) > 1.d-11) error stop 'field-loop divergence'
+            previous = magnetic
+            incoming = state()
+        end do
+        ! A dissipative update that erases the loop must also fail.
+        return_error = sqrt(sum((Bx-initial_x)**2+(By-initial_y)**2)/initial)
+        call check('guarded HLLD transports the 64-square loop without growth', &
+            magnetic > 0.85d0*initial .and. return_error < 0.25d0)
+    end subroutine
+
+    subroutine check_induction_flux()
+        real(8) :: cell(N,N), face(N,N), flow(N,N), low_x(N), low_y(N)
+        integer :: i
+
+        ! For a 1D state the transverse face EMF equals the cell EMF.
+        ! The corner must recover the normal Riemann EMF, including at seams.
+        do i = 1, N
+            cell(i,:) = mod(i, 5)
+            face(i,:) = mod(i, 7)
+            flow(i,:) = mod(i, 3) - 1
+        end do
+        low_x = 0.d0; low_y = 0.d0
+        b_x = 0.d0; b_y = 0.d0
+        call constrained_transport(b_x, b_y, -face, cell, dx, dx/16, N, N, &
+                                   low_x, low_y, -face(N,:), cell(:,N), flow, flow, cell)
+        call check('periodic CT preserves the x induction flux', all(b_x == 0.d0) .and. &
+            all(b_y == (face-cshift(face,-1,dim=1))/16))
+        cell = transpose(cell); face = transpose(face); flow = transpose(flow)
+        b_x = 0.d0; b_y = 0.d0
+        call constrained_transport(b_x, b_y, -cell, face, dx, dx/16, N, N, &
+                                   low_x, low_y, -cell(N,:), face(:,N), flow, flow, cell)
+        call check('periodic CT preserves the y induction flux', all(b_y == 0.d0) .and. &
+            all(b_x == (cshift(face,-1,dim=2)-face)/16))
     end subroutine
 
     subroutine reversal(gas, phase, stages)

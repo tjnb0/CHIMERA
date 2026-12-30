@@ -99,13 +99,13 @@ by an ideal equation of state with adiabatic index gamma.
 ## Optional periodic pressure guard
 
 For a global native solve in Fortran, pass a `pressure_guard` report to
-`run_simulation` after initializing problem 1. The ordinary CLI and callers
+`run_simulation` after initializing problem 1 or 3. The ordinary CLI and callers
 that omit this argument keep the existing solver behavior.
 
 ```fortran
 use mhd_driver, only: run_simulation, pressure_guard
 type(pressure_guard) :: recovery
-! Initialize problem 1 and its conserved state before advancing.
+! Initialize problem 1 or 3 and its conserved state before advancing.
 call run_simulation(verbose=.false., t_stop=0.01d0, guard=recovery)
 if (recovery%failed) error stop 'periodic step failed'
 ```
@@ -121,7 +121,15 @@ advance only on acceptance. Check `failed` and the achieved time `t`.
 when recovery succeeds. For a pressure rejection, `last_pressure` gives
 the rejected minimum.
 
-This experimental mode requires the periodic problem 1 setup with
+For the guarded field loop (problem 3), independently reconstructed normal
+fields could amplify magnetic energy despite small discrete divergence.
+Both sides of each face now use the same staggered normal field at fixed
+thermal pressure. The contact-upwind corner electric field recovers the
+one-dimensional induction flux on either axis. Both changes apply to
+every stage and retry, including Rusanov and HLLE. The guarded vortex
+(problem 1) retains its previous reconstruction and corner average.
+
+This experimental mode requires a fully periodic setup with
 γ = 5/3, MC, MOOD and CFL 0.30. Open boundaries, tracers, probes, face
 mixing and complete-state proposals are unsupported. The guard can
 exhaust its retries. See the [rollback tests](tests/fortran/test_pressure_guard.f90).

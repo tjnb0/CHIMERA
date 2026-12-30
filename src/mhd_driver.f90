@@ -88,7 +88,7 @@ contains
         type(pressure_guard), intent(out), optional :: guard
         type(hybrid_plan) :: plan
         type(hybrid_stats) :: report
-        logical :: do_verbose, replaced, first_order, accepted
+        logical :: do_verbose, replaced, first_order, accepted, field_loop_ct
         real(8) :: t_goal
         real(8) :: bx_lo(N), by_lo(N), bx_lo_0(N), by_lo_0(N)
         integer :: actual_pct
@@ -118,10 +118,14 @@ contains
         outputCount    = 1
         timeStampCount = 1
         first_order = .false.
+        ! Use the paired face and corner corrections at every stage and retry
+        ! of a guarded periodic field loop. Other solves retain their original CT.
+        field_loop_ct = present(guard) .and. problem_type == 3
 
         if (present(guard)) then
             if (present(stats)) stats = report
-            if (problem_type /= 1 .or. any([bc_xlo,bc_xhi,bc_ylo,bc_yhi] /= BC_PERIODIC) .or. &
+            if ((problem_type /= 1 .and. problem_type /= 3) .or. &
+                any([bc_xlo,bc_xhi,bc_ylo,bc_yhi] /= BC_PERIODIC) .or. &
                 prescribed_bc_state_is_set .or. tracer_enabled .or. probes_enabled .or. &
                 gamma /= 5.d0/3.d0 .or. .not. useSlopeLimiting .or. slope_limiter /= LIMITER_MC .or. &
                 .not. fallback_2_MOOD .or. courant_fac /= 0.3d0) then
@@ -264,7 +268,7 @@ contains
             build_fluxes = .true.
             if (present(guard)) then
                 guard%stage_evaluations = guard%stage_evaluations + 1
-                call compute_stage_fluxes(plan, stage, first_order, floor_hit)
+                call compute_stage_fluxes(plan, stage, first_order, field_loop_ct, floor_hit)
                 if (floor_hit) then
                     guard%last_reason = 'face_floor'
                     write(guard%last_phase, '(A,I1)') 'faces', stage
@@ -272,7 +276,7 @@ contains
                     build_fluxes = .false.
                 end if
             else
-                call compute_stage_fluxes(plan, stage, first_order)
+                call compute_stage_fluxes(plan, stage, first_order, field_loop_ct)
             end if
         end function build_fluxes
 
@@ -289,7 +293,8 @@ contains
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage1, tracer_xhi_stage1, tracer_ylo_stage1, tracer_yhi_stage1)
+            call finish_stage(plan%base, bx_lo, by_lo, field_loop_ct, &
+                              tracer_xlo_stage1, tracer_xhi_stage1, tracer_ylo_stage1, tracer_yhi_stage1)
             if (.not. valid_state(guard, 'euler1')) return
 
             call average_face_to_cell_B(b_x, b_y, N, N, Bx, By, bx_lo, by_lo)
@@ -303,7 +308,8 @@ contains
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage2, tracer_xhi_stage2, tracer_ylo_stage2, tracer_yhi_stage2)
+            call finish_stage(plan%base, bx_lo, by_lo, field_loop_ct, &
+                              tracer_xlo_stage2, tracer_xhi_stage2, tracer_ylo_stage2, tracer_yhi_stage2)
             if (.not. valid_state(guard, 'euler2')) return
 
             Mass   = 0.75d0*Mass_0   + 0.25d0*Mass
@@ -332,7 +338,8 @@ contains
             call update_conserved(Momy,   flux_Momy_X,   flux_Momy_Y,   dx, dt, N, N)
             call update_conserved(Energy, flux_Energy_X, flux_Energy_Y, dx, dt, N, N)
             if (.not. present(guard)) call apply_conserved_floors(Mass, Momx, Momy, Energy, Bx, By, vol, gamma, N, N)
-            call finish_stage(plan%base, bx_lo, by_lo, tracer_xlo_stage3, tracer_xhi_stage3, tracer_ylo_stage3, tracer_yhi_stage3)
+            call finish_stage(plan%base, bx_lo, by_lo, field_loop_ct, &
+                              tracer_xlo_stage3, tracer_xhi_stage3, tracer_ylo_stage3, tracer_yhi_stage3)
             if (.not. valid_state(guard, 'euler3')) return
 
             Mass   = (1.0d0/3.0d0)*Mass_0   + (2.0d0/3.0d0)*Mass
@@ -360,7 +367,8 @@ contains
     end subroutine run_simulation
 
 
-    subroutine finish_stage(solver, bx_lo, by_lo, xlo_change, xhi_change, ylo_change, yhi_change)
+    subroutine finish_stage(solver, bx_lo, by_lo, field_loop_ct, xlo_change, xhi_change, ylo_change, yhi_change)
+        logical, intent(in) :: field_loop_ct
         integer, intent(in) :: solver
         real(8), intent(inout) :: bx_lo(N), by_lo(N)
         real(8), intent(out) :: xlo_change, xhi_change, ylo_change, yhi_change
@@ -369,8 +377,14 @@ contains
         ! Use the same low-face Riemann solve for fluid, induction and tracer.
         ! The primitive fields and tracer fractions still hold the stage inputs.
         call apply_xlo_ylo_boundary_corrections(solver, mass_xlo, mass_ylo, flux_by_xlo, flux_bx_ylo)
-        call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N, &
-                                   bx_lo, by_lo, flux_by_xlo, flux_bx_ylo)
+        if (field_loop_ct) then
+            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N, &
+                                       bx_lo, by_lo, flux_by_xlo, flux_bx_ylo, &
+                                       flux_Mass_X, flux_Mass_Y, vy*Bx-vx*By)
+        else
+            call constrained_transport(b_x, b_y, flux_By_X, flux_Bx_Y, dx, dt, N, N, &
+                                       bx_lo, by_lo, flux_by_xlo, flux_bx_ylo)
+        end if
         ! Complete both sides of the tracer balance before roundoff clipping.
         call apply_tracer_boundary_fluxes(dt, mass_xlo, mass_ylo, xlo_change, xhi_change, ylo_change, yhi_change)
         if (tracer_enabled) call update_tracer_state(dt)
@@ -481,10 +495,10 @@ contains
     end subroutine apply_xlo_ylo_boundary_corrections
 
 
-    subroutine compute_stage_fluxes(plan, stage, first_order, floor_hit)
+    subroutine compute_stage_fluxes(plan, stage, first_order, field_loop_ct, floor_hit)
         type(hybrid_plan), intent(in) :: plan
         integer, intent(in) :: stage
-        logical, intent(in) :: first_order
+        logical, intent(in) :: first_order, field_loop_ct
         logical, intent(out), optional :: floor_hit
 
         if (present(floor_hit)) floor_hit = .false.
@@ -557,6 +571,18 @@ contains
             vy_XL,  vy_XR,  vy_YL,  vy_YR,  &
             rho, vx, vy, P, Bx, By)
 
+        if (field_loop_ct) then
+            ! CT stores one normal B per face. Reconstructing it independently
+            ! from each cell can feed magnetic energy into a translating loop
+            ! even while div(B) stays small. Match both states after fallback,
+            ! changing total pressure only by the change in magnetic pressure.
+            call match_normal(b_x, Bx_XL, By_XL, P_XL, floor_hit)
+            call match_normal(b_x, Bx_XR, By_XR, P_XR, floor_hit)
+            call match_normal(b_y, By_YL, Bx_YL, P_YL, floor_hit)
+            call match_normal(b_y, By_YR, Bx_YR, P_YR, floor_hit)
+            if (floor_hit) return
+        end if
+
         call face_fluxes(plan, stage, 1, rho_XL, rho_XR, vx_XL, vx_XR, vy_XL, vy_XR, P_XL, P_XR, &
                             Bx_XL, Bx_XR, By_XL, By_XR, flux_Mass_X,   &
                             flux_Momx_X, flux_Momy_X, flux_Energy_X, flux_By_X)
@@ -566,5 +592,26 @@ contains
                             flux_Momy_Y, flux_Momx_Y, flux_Energy_Y, flux_Bx_Y)
         if (tracer_enabled) call compute_tracer_stage_fluxes(flux_Mass_X, flux_Mass_Y)
     end subroutine compute_stage_fluxes
+
+    subroutine match_normal(face, bn, bt, pt, floor_hit)
+        real(8), intent(in) :: face(N,N), bt(N,N)
+        real(8), intent(inout) :: bn(N,N), pt(N,N)
+        logical, intent(inout) :: floor_hit
+        real(8) :: thermal, magnetic
+        integer :: i, j
+
+        do j = 1, N
+            do i = 1, N
+                magnetic = 0.5d0 * (face(i,j)**2 + bt(i,j)**2)
+                if (bn(i,j) /= face(i,j)) then
+                    thermal = pt(i,j) - 0.5d0 * (bn(i,j)**2 + bt(i,j)**2)
+                    pt(i,j) = thermal + magnetic
+                    bn(i,j) = face(i,j)
+                end if
+                thermal = pt(i,j) - magnetic
+                if (.not. ieee_is_finite(thermal) .or. thermal < P_floor) floor_hit = .true.
+            end do
+        end do
+    end subroutine match_normal
 
 end module mhd_driver
