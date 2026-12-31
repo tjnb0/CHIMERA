@@ -21,6 +21,16 @@ a.out
 *.hdf5
 outputs/
 
+# Local attachments, exported reports and rendering scratch space
+/.codex-attachments/
+/output/
+/tmp/pdfs/
+
+# Preserved local studies. Edit studies in ../CHIMERA-CME-Research instead.
+# Keep these copies and both output directories intact.
+/research/
+/experiments/
+
 # Exception for Orszag-Tang Vortex reference data
 !/tests/validation/ot_reference.h5
 

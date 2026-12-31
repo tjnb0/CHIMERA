@@ -121,11 +121,11 @@ Required environment variables for this machine:
 - `Verified`: `python3 scripts/run_tests.py --all`
 
 ## CME Surrogate Entry Points
-- `Verified`: `scripts/generate_cme_surrogate_design.py` builds or refreshes `experiments/cme_surrogate_v1/{pilot_cases.csv,pilot_results.csv,manifest.csv,derived_parameters.csv}` from `design.yaml`, with the production manifest carrying a single compatibility cohort label `split=all`.
+- `scripts/generate_cme_surrogate_design.py` rewrites the configuration and writes the manifest, derived parameters and pilot tables beside it. Follow the [new study workflow](cme_surrogate_dataset.md#running-a-new-study) to pass a separate copy with `--config` and select the matching `--manifest` and output directory.
 - `Verified`: `scripts/run_cme_surrogate_ensemble.py` supports design-time estimation plus execution controls such as `--new-run`, `--resume`, `--status`, `--verify`, `--restart-incomplete`, `--restart-failed`, `--restart-corrupted`, and `--restart-stale`.
 - `Verified`: Completed ensemble run directories now include `field_evolution.png`, `probe_signals.png`, `probe_peak_maps.png`, and `plot_manifest.json` in addition to `fields.h5`, `probes.h5`, and `status.json`; `--verify` backfills those plot products for older completed runs when needed.
-- `Verified`: `scripts/consolidate_cme_surrogate_dataset.py` converts completed raw `probes.h5` files into one ML-ready dataset at `outputs/cme_surrogate_v1/dataset/dataset.h5`.
-- `Verified`: `scripts/summarize_cme_surrogate_dataset.py` writes `outputs/cme_surrogate_v1/experiment_summary.json`, which is the compact status view of the run index and consolidated dataset.
+- `scripts/consolidate_cme_surrogate_dataset.py` converts completed raw `probes.h5` files into `dataset/dataset.h5` under the selected `--experiment` directory.
+- `scripts/summarize_cme_surrogate_dataset.py` writes `experiment_summary.json` in that directory with the run index and consolidated dataset summary.
 
 ## What The Unified Runner Actually Does
 - `Verified`: Default mode runs structural, physics, and stress suites, but not validation.

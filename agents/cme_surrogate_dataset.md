@@ -1,6 +1,6 @@
 # CME Surrogate Dataset
 
-This document records the first-version CME-surrogate dataset workflow that was verified in this workspace on 2026-06-24.
+This guide describes the CME surrogate solver interface and its original 2026-06-24 workflow. The [research repository](../../CHIMERA-CME-Research/README.md) owns the frozen design and study records. Use the [new study workflow](#running-a-new-study) for fresh runs.
 
 ## Boundary verification and downstream use
 
@@ -27,7 +27,7 @@ The pilot computes the tracer centroid from columns for x and rows for y. Run va
 - `Verified`: The solver case is a controlled MHD surrogate, not a realistic CME model.
 - `Verified`: The ML target is `simulation parameters -> 5x5 probe time-series signals`.
 - `Verified`: The implementation lives on top of `problem_type=6` with `wind_case=cme_surrogate_v1` and `probe_preset=cme_surrogate_v1`.
-- `Verified`: The current production-sized manifest contains `512` cases, but the verified acceptance run in this workspace remained a bounded smoke subset with `5` completed cases.
+- The [preserved manifest](../../CHIMERA-CME-Research/experiments/cme_surrogate_v1/manifest.csv) contains 512 cases.
 
 ## Physical Contract
 - `Verified`: Domain: `x,y in [-5, 5]`.
@@ -35,7 +35,7 @@ The pilot computes the tracer centroid from columns for x and rows for y. Run va
 - `Verified`: Ambient wind points in `+x` with `rho_w=1`, `p_w=1`, `Vy_w=0`, `By_w=0`.
 - `Verified`: The magnetic field is uniform and aligned with `+x`, with `Bx_w = sqrt(2 / beta_w)` in the code's normalization.
 - `Verified`: The injected blob starts at `x_cme0=-2.0`, `y_cme0=b * R0`, with `R0=0.30` and `interface_width=0.06`.
-- `Verified`: The current checked-in design integrates each production case to `t_final=10.0`.
+- `Verified`: The preserved research design integrates each production case to `t_final=10.0`.
 - `Verified`: Pressure equilibrium is enforced at startup: `p_cme = p_w`.
 - `Verified`: Density uses `rho_cme = chi * rho_w`.
 - `Verified`: Velocity uses `U_cme = U_sw + DeltaU`, with both ambient and blob `Vy=0`.
@@ -47,11 +47,11 @@ The pilot computes the tracer centroid from columns for x and rows for y. Run va
 - `Verified`: `beta_w in [0.5, 8.0]`
 - `Verified`: `impact_parameter_b in [-0.5, 0.5]`
 - `Verified`: Design sampling uses scrambled Sobol with seed `20260622`.
-- `Verified`: The checked-in `512`-case manifest uses a single compatibility cohort label, `split=all`; no train/validation/test partition files are generated in this version.
+- `Verified`: The preserved `512`-case manifest uses a single compatibility cohort label, `split=all`; no train/validation/test partition files are generated in this version.
 
 ## Derived Tables
-- `Verified`: `experiments/cme_surrogate_v1/derived_parameters.csv` stores:
-  `U_cme`, `U_rel`, `Ms_sw`, `Ms_cme`, `Ms_rel`, `MA_sw`, `MA_cme`, `MA_rel`, `Mf_sw`, `Mf_cme`, `Mf_rel`, `Bx_w`, `magnetic_pressure`, `ram_pressure_sw`, `ram_pressure_cme`, `ram_pressure_rel`, `t_cc`, `ballistic_arrival_time`, `cells_per_radius`, `final_time`.
+- The generator writes `derived_parameters.csv` beside the design. Its columns include
+  `U_cme`, `U_rel`, `Ms_sw`, `Ms_cme`, `Ms_rel`, `MA_sw`, `MA_cme`, `MA_rel`, `Mf_sw`, `Mf_cme`, `Mf_rel`, `Bx_w`, `magnetic_pressure`, `ram_pressure_sw`, `ram_pressure_cme`, `ram_pressure_rel`, `t_cc`, `ballistic_arrival_time`, `cells_per_radius` and `final_time`.
 
 ## Probe Contract
 - `Verified`: Probe output is solver-native and written to `probes.h5` alongside `fields.h5`.
@@ -71,58 +71,67 @@ The pilot computes the tracer centroid from columns for x and rows for y. Run va
 - `Verified`: `probe_peak_maps.png` maps peak `rho`, peak `P`, peak `|B|`, and tracer fluence across the `5 x 5` sensor array.
 - `Verified`: `scripts/run_cme_surrogate_ensemble.py --verify` backfills these plot artifacts for already-completed runs if they are missing.
 
-## Verified Entry Points
-Generate or refresh the design:
+## Running a new study
+
+Run the following from the CHIMERA root with the solver built. The generator rewrites its configuration and creates tables beside it. Work in a fresh directory under the research repository's ignored `runs/` folder. Keep the imported design, manifest and historical output directories intact.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/generate_cme_surrogate_design.py --config experiments/cme_surrogate_v1/design.yaml
+research=../CHIMERA-CME-Research
+inputs="$research/experiments/cme_surrogate_v1"
+mkdir -p "$research/runs"
+study=$(mktemp -d "$research/runs/cme-surrogate.XXXXXXXX")
+manifest="$study/manifest.csv"
+ensemble="$study/ensemble"
+cp "$inputs/design.yaml" "$study/design.yaml" &&
+  OMP_NUM_THREADS=1 .venv/bin/python scripts/generate_cme_surrogate_design.py --config "$study/design.yaml" --output-dir "$study" --skip-pilot
 ```
 
-Estimate production runtime from the pilot:
+The example reuses the design's resolution without launching a pilot. For a new resolution study or a runtime estimate, replace `--skip-pilot` with `--force-pilot` to run the calibration cases. Save the study path for later sessions. To use the frozen manifest directly, set `manifest="$inputs/manifest.csv"` and skip the copy and generation commands.
+
+Create a fresh pending run index and print commands without launching simulations.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --estimate-only --jobs 1
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --new-run --dry-run --limit 4
 ```
 
-Create a fresh pending run index and print commands without launching:
+Estimate production runtime after a fresh pilot.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --new-run --dry-run --limit 4
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --estimate-only --jobs 1
 ```
 
-Run or resume selected cases:
+Run or resume selected cases.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --limit 4 --jobs 1 --live-log
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --case-id case_000018 --jobs 1 --live-log
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --jobs 1 --live-log --delete-field-h5-after-postprocess
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --resume --limit 4 --jobs 1 --live-log
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --resume --case-id case_000018 --jobs 1 --live-log
 ```
 
-Inspect active cases, rebuild status, and verify outputs:
+Inspect active cases, rebuild status and verify outputs for the new ensemble.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --inspect-running --stall-timeout 900
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --status
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --verify
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --inspect-running --stall-timeout 900
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --status
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --verify
 ```
 
-Run one live-debug case:
+Run one live-debug case.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --case-id case_000012 --jobs 1 --live-log --heartbeat-interval 30 --hdf5-check-interval 120 --stall-timeout 900 --resume
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --case-id case_000012 --jobs 1 --live-log --heartbeat-interval 30 --hdf5-check-interval 120 --stall-timeout 900 --resume
 ```
 
-Rerun interrupted work after a manual kill or Ctrl+C:
+Rerun interrupted work after a manual kill or Ctrl+C.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest experiments/cme_surrogate_v1/manifest.csv --experiment outputs/cme_surrogate_v1 --resume --jobs 1 --live-log --heartbeat-interval 60 --hdf5-check-interval 300 --stall-timeout 1800
+OMP_NUM_THREADS=1 .venv/bin/python scripts/run_cme_surrogate_ensemble.py --manifest "$manifest" --experiment "$ensemble" --resume --jobs 1 --live-log --heartbeat-interval 60 --hdf5-check-interval 300 --stall-timeout 1800
 ```
 
-Consolidate completed probe outputs into one dataset and summarize it:
+Consolidate completed probe outputs into one dataset and summarize it.
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python scripts/consolidate_cme_surrogate_dataset.py --experiment outputs/cme_surrogate_v1 --manifest experiments/cme_surrogate_v1/manifest.csv
-OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --experiment outputs/cme_surrogate_v1
+OMP_NUM_THREADS=1 .venv/bin/python scripts/consolidate_cme_surrogate_dataset.py --experiment "$ensemble" --manifest "$manifest"
+OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --experiment "$ensemble"
 ```
 
 ## Run-Index Contract
@@ -134,7 +143,7 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 - `Verified`: The verified recovery drill removed one completed case's `probes.h5`, `--verify` downgraded it to `incomplete`, and `--restart-incomplete --case-id case_000000` restored it to `completed`.
 
 ## Live Monitoring And Recovery
-- `Verified`: Each active case now writes `outputs/cme_surrogate_v1/runs/<case_id>/heartbeat.json` while CHIMERA is still running.
+- Each active case writes `$ensemble/runs/<case_id>/heartbeat.json` while CHIMERA is still running.
 - `Verified`: `heartbeat.json` records `case_id`, `pid`, `started_at`, `last_heartbeat_at`, `elapsed_wall_time_s`, `command`, `log_file`, `field_h5`, `probe_h5`, `field_h5_size_bytes`, `probe_h5_size_bytes`, `run_log_size_bytes`, `last_log_line`, `final_time_target`, `inferred_latest_time`, `inferred_n_field_snapshots`, `inferred_n_probe_samples`, `status`, `last_progress_at`, `progress_age_s`, and `progress_active`.
 - `Verified`: `--live-log` prints concise monitor lines such as `case_000012 elapsed=620s log=1.2MB field=80.0MB probes=4.0MB latest_t=1.84/10.00 snapshots=37 probe_samples=492 status=running`.
 - `Verified`: By default the runner keeps `fields.h5`. `--delete-field-h5-after-postprocess` is an opt-in mode that removes `fields.h5` only after validation and plot generation succeed, so later `--status` and `--verify` still treat the run as completed.
@@ -144,21 +153,8 @@ OMP_NUM_THREADS=1 .venv/bin/python scripts/summarize_cme_surrogate_dataset.py --
 - `Verified`: `--resume` skips valid `completed` cases, reruns `pending`, `failed`, `terminated`, `stalled`, `timeout`, `incomplete`, and `corrupted` cases, and leaves `stale` cases alone unless `--restart-stale` is requested explicitly.
 - `Verified`: On this laptop, safe production defaults are `--jobs 1` and at most `--jobs 2`. The runner warns when `--jobs` exceeds `4` or the detected physical-core count because CHIMERA can be CPU- and memory-heavy.
 
-## Pilot And Smoke Results
-- `Verified`: The pilot suite ran `12` cases: four named scenarios at resolutions `160`, `192`, and `256`.
-- `Verified`: `passes_pilot_criteria` counts by resolution were `160 -> 0/4`, `192 -> 0/4`, `256 -> 4/4`, so `production_resolution=256`.
-- `Verified`: Mean pilot wall times were approximately `19.64 s` at `160`, `35.23 s` at `192`, and `86.07 s` at `256`.
-- `Verified`: The `slow_low_chi_strong_field` pilot completed cleanly at all three resolutions but never crossed the center probe threshold, so its per-run `quality_pass` flag remained false even though the solver stayed stable.
-- Note: The configured CME-surrogate domain has since been expanded to `[-5,5]`, the production manifest has since been reduced to `512` cases, and the checked-in design now runs to `t_final=10.0`. Regenerate design artifacts and rerun the pilot before trusting the checked-in pilot timing or production estimates for the next launch.
-- Note: The interrupted production run in `outputs/cme_surrogate_v1_prod512_delete_fields_20260704` belongs to the older `t_final=6.0` manifest and should not be resumed after the `t_final=10.0` regeneration.
-- `Verified`: The bounded smoke subset currently contains five completed cases:
-  `case_000000`, `case_000001`, `case_000002`, `case_000003`, and `case_000018`.
-- `Verified`: Their wall times ranged from about `105.66 s` to `128.48 s`, and all five passed the built-in quality checks.
-- `Verified`: The checked-in smoke subset still consists of five completed example cases, but any exact pending/excluded counts from the older `1024`-case manifest should be treated as stale after the move to `512` cases.
-- `Verified`: A fresh one-case `--new-run` smoke in `/private/tmp/cme_surrogate_plot_smoke.0bFqss` completed `case_000000` in about `117.98 s` and wrote the same plot artifact set automatically.
+## Study results and consolidated dataset
 
-## Consolidated Dataset Artifacts
-- `Verified`: Consolidation writes `outputs/cme_surrogate_v1/dataset/dataset.h5` and `dataset_summary.json`.
-- `Verified`: The current smoke dataset shape is `signals (5, 768, 5, 5, 7)`, with `inputs (5, 5)` and `derived_parameters (5, 20)`.
-- `Verified`: The checked-in smoke dataset summary still reports `cohort_label=all`, `quality_filtered=true`, and `n_cases=5`; exact excluded-case counts from the older `1024`-case manifest are now stale.
-- `Verified`: `outputs/cme_surrogate_v1/experiment_summary.json` now provides a compact view of run-index counts, dataset size, signal ranges, and example excluded cases without printing the entire time grid.
+See the [pilot and smoke run notes](../../CHIMERA-CME-Research/studies/cme-surrogate/history.md) for historical measurements and the old manifest versions. Use a fresh directory for a new design. Never resume the interrupted `t_final=6.0` run with a `t_final=10.0` manifest.
+
+Consolidation writes `$ensemble/dataset/dataset.h5` and `dataset_summary.json`. The file `$ensemble/experiment_summary.json` provides run-index counts, dataset size, signal ranges and example excluded cases without printing the entire time grid.

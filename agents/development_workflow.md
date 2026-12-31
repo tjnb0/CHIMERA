@@ -12,11 +12,16 @@
 main
   \
    codex/dev
-      ├── codex/feature/<description>
-      ├── codex/fix/<description>
-      ├── codex/docs/<description>
-      └── codex/experiment/<description>
+      ├── codex/feature/<project>/<study>/<description>
+      ├── codex/fix/<project>/<study>/<description>
+      ├── codex/docs/<project>/<study>/<description>
+      └── codex/experiment/<project>/<study>/<description>
 ```
+
+Include the project and study in new task branch names. For example, a feature
+for the continuous tunnel in SNOW–CHIMERA Paper 1 would use
+`codex/feature/snow-chimera/paper1/continuous-tunnel`. Use `continuum` only
+for the separate Continuum project. Existing branches keep their names.
 
 - `Verified`: All new task branches should start from `codex/dev`.
 - `Verified`: Agents must not synchronize `main` and `codex/dev` without explicit authorization.

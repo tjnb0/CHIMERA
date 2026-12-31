@@ -23,6 +23,19 @@ fixed, and driven inflow.
 Output is written to HDF5, with each field stored as a sequence of snapshots
 alongside the realized physics parameters (gamma, Mach number, plasma beta).
 
+## CME and SNOW studies
+
+CHIMERA contains the solver, reusable tools and regression tests. The sibling
+[CHIMERA-CME-Research repository](../CHIMERA-CME-Research/README.md) holds
+study inputs, plans, manuscripts and replay scripts. Run `./cme check` and
+`./cme verify --full` there for historical verification. See the
+[CME surrogate guide](agents/cme_surrogate_dataset.md#running-a-new-study)
+to start a new run from this checkout.
+
+Existing `research/` and `experiments/` directories here are ignored local
+copies. Preserve them and the simulation outputs. Avoid Git cleanup commands
+that remove ignored files.
+
 ---
 
 ## Example Outputs

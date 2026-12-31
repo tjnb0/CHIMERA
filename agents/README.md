@@ -12,6 +12,11 @@ This directory is the durable onboarding workspace for CHIMERA contributors and 
 - [development_workflow.md](development_workflow.md)
 
 ## Which Docs To Read For Which Task
+- For SNOW and CHIMERA CME investigations, use the sibling
+  [research repository](../../CHIMERA-CME-Research/README.md) and its
+  [investigation workflow](../../CHIMERA-CME-Research/research/integration/NEXT.md#running-an-investigation).
+  Keep solver changes and regression tests here. Leave the ignored local
+  study copies and historical outputs intact.
 - Documentation tasks:
   Read [codebase_overview.md](codebase_overview.md), [build_and_test.md](build_and_test.md), and [open_questions.md](open_questions.md).
 - Build or test tasks:
